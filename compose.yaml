@@ -1,0 +1,29 @@
+services:
+  gpx-atlas:
+    build: .
+    image: gpx-atlas:local
+    container_name: gpx-atlas
+    restart: unless-stopped
+    user: "${UID:-1000}:${GID:-1000}"
+    ports:
+      - "8080:8080"
+    environment:
+      ADDR: "0.0.0.0:8080"
+      TZ: "Europe/Paris"
+      GPX_DIR: "/data/gpx"
+      DB_DIR: "/data/db"
+      CACHE_DIR: "/data/cache"
+      IMPORT_DIR: "/data/import"
+      SHARE_DIR: "/data/shared"
+      # Optional: free Maanmittauslaitos API key for official Finland topo tiles
+      # MML_API_KEY: "${MML_API_KEY}"
+      # Optional: swap to a self-hosted BRouter container later
+      # BROUTER_URL: "http://brouter:17777/brouter"
+    volumes:
+      - ./data/gpx:/data/gpx
+      - ./data/db:/data/db
+      - ./data/cache:/data/cache
+      - ./data/import:/data/import:ro
+      - ./data/shared:/data/shared
+    security_opt:
+      - no-new-privileges:true

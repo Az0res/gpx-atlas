@@ -1,0 +1,11 @@
+.git
+.gitignore
+bin/
+data/
+cmd/gpx-atlas/dist/
+web/node_modules/
+web/dist/
+deploy/
+*.md
+.env
+.env.*

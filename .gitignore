@@ -1,0 +1,20 @@
+# Local dev data
+/data/
+*.db
+*.db-wal
+*.db-shm
+
+# Built binaries & frontend outputs
+/bin/
+/gpx-atlas
+/cmd/gpx-atlas/dist/
+/web/dist/
+/web/node_modules/
+
+# Env & IDE
+.env
+.env.*
+.idea/
+.vscode/
+*.swp
+.DS_Store

@@ -1,0 +1,51 @@
+# Synology Container Manager Project: /volume2/docker/gpx-atlas/compose.yaml
+# Matches nas.lan conventions (user 1027:65536, bridge networking, port 8085 -> Pi Nginx maps.letsgosomewhe.re).
+#
+# Pre-create folders on NAS before clicking Build/Start in Container Manager:
+#   /volume2/docker/gpx-atlas/db                           (SQLite DB — NEVER inside Synology Drive!)
+#   /volume2/docker/gpx-atlas/cache                        (DEM & Scandinavia map tiles — exclude from Backrest!)
+#   /volume1/homes/javier/Documents/travel/GPX/gpx-atlas   (plain .gpx archive)
+#   /volume1/homes/javier/Documents/travel/GPX/gpx-shared  (optional shareable GPX copies folder)
+
+services:
+  gpx-atlas:
+    # Option A (Recommended — zero build on NAS, works with WUD):
+    image: ghcr.io/az0res/gpx-atlas:latest
+    # Option B (Build directly on NAS if you copy repo to /volume2/docker/gpx-atlas/src):
+    # build: ./src
+    # image: gpx-atlas:local
+    container_name: gpx-atlas
+    user: "1027:65536"
+    restart: always
+    network_mode: bridge
+    ports:
+      - "8085:8080/tcp"
+    environment:
+      - TZ=Europe/Paris
+      - ADDR=0.0.0.0:8080
+      - GPX_DIR=/data/gpx
+      - DB_DIR=/data/db
+      - CACHE_DIR=/data/cache
+      - IMPORT_DIR=/data/import
+      - SHARE_DIR=/data/shared
+      # Optional: put MML_API_KEY in /volume2/docker/gpx-atlas/.env for Finland Maastokartta
+      - MML_API_KEY=${MML_API_KEY:-}
+    volumes:
+      # Plain .gpx archive inside travel/GPX
+      - /volume1/homes/javier/Documents/travel/GPX/gpx-atlas:/data/gpx
+      # Optional share folder for "Also save copy to share folder"
+      - /volume1/homes/javier/Documents/travel/GPX/gpx-shared:/data/shared
+      # Existing travel folder mounted read-only for manual recursive imports
+      - /volume1/homes/javier/Documents/travel:/data/import:ro
+      # SQLite DB & tile cache strictly on /volume2/docker (NEVER inside Synology Drive)
+      - /volume2/docker/gpx-atlas/db:/data/db
+      - /volume2/docker/gpx-atlas/cache:/data/cache
+    labels:
+      # Option A (GHCR): set true if you want WUD to watch ghcr.io/az0res/gpx-atlas:latest
+      - wud.watch=true
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 512M
