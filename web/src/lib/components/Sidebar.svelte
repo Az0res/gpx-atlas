@@ -69,6 +69,7 @@
     onTabChange: (t: SidebarTab) => void;
     onFilterChange: (f: TrackFilters) => void;
     onSelectTrack: (id: number) => void;
+    onFocusProjectTrack?: (id: number) => void;
     onSelectTrip: (id: number) => void;
     onAutoSelectCandidate?: (
       top: { kind: 'trip' | 'track'; id: number } | null,
@@ -76,7 +77,7 @@
     ) => void;
     onUpdateTrackMeta: (
       id: number,
-      patch: { activity_type?: string; track_role?: TrackRole },
+      patch: { name?: string; activity_type?: string; track_role?: TrackRole },
     ) => void;
     onDeleteTrack: (id: number) => void;
     onEditTrackInPlanner: () => void;
@@ -175,6 +176,7 @@
     onTabChange,
     onFilterChange,
     onSelectTrack,
+    onFocusProjectTrack,
     onSelectTrip,
     onAutoSelectCandidate,
     onUpdateTrackMeta,
@@ -224,6 +226,42 @@
   let dragOver = $state(false);
   let expandedTrips = $state<Record<number, boolean>>({});
   let expandedCountries = $state<Record<string, boolean>>({});
+
+  // Inline track rename state
+  let trackNameDraft = $state('');
+  let trackNameDirty = $state(false);
+  let lastTrackRenameId: number | null = null;
+
+  $effect(() => {
+    const id = activeTrack?.id ?? null;
+    const name = activeTrack?.name ?? '';
+    if (id !== lastTrackRenameId) {
+      lastTrackRenameId = id;
+      trackNameDraft = name;
+      trackNameDirty = false;
+    } else if (!trackNameDirty) {
+      trackNameDraft = name;
+    }
+  });
+
+  function commitTrackRename() {
+    if (!activeTrack) return;
+    const trimmed = trackNameDraft.trim();
+    trackNameDirty = false;
+    if (trimmed && trimmed !== activeTrack.name) {
+      onUpdateTrackMeta(activeTrack.id, { name: trimmed });
+    } else {
+      trackNameDraft = activeTrack.name;
+    }
+  }
+
+  // Auto-expand the active project in the archive tree
+  $effect(() => {
+    const tid = activeTrip?.trip.id;
+    if (tid && !expandedTrips[tid]) {
+      expandedTrips = { ...expandedTrips, [tid]: true };
+    }
+  });
 
   // Inline waypoint edit state
   let editingWptIdx = $state<number | null>(null);
@@ -489,7 +527,7 @@
           <div class="brand-title">gpx-atlas</div>
           {#if health}
             <div class="muted" style="font-size:10.5px">
-              {health.tracks} tracks · {health.trips} trips
+              {health.tracks} tracks · {health.trips} projects
             </div>
           {/if}
         </div>
@@ -574,12 +612,106 @@
           </div>
         </div>
 
-        <!-- Active track quick actions bar -->
-        {#if activeTrack}
+        <!-- Active Project card (all project tracks selected together, click any individual track to focus/edit) -->
+        {#if activeTrip}
           <div class="card active-card">
             <div class="row-between">
-              <strong class="ellipsis">{activeTrack.name}</strong>
+              <strong class="ellipsis">🗺 {activeTrip.trip.name}</strong>
+              <span class="chip">Project · {activeTrip.tracks.length}</span>
+            </div>
+            <div class="muted small">
+              {activeTrip.trip.country}
+              {activeTrip.trip.trip_date ? `· ${activeTrip.trip.trip_date}` : ''}
+              · {formatDist(activeTrip.trip.total_distance_m)}
+              · +{formatEle(activeTrip.trip.total_ascent_m)}
+            </div>
+            <div class="proj-track-list">
+              {#each activeTrip.tracks as ptr}
+                {@const rm = roleMeta(ptr.track_role)}
+                <button
+                  class="day-row"
+                  class:selected={activeTrack?.id === ptr.id}
+                  onclick={() =>
+                    onFocusProjectTrack ? onFocusProjectTrack(ptr.id) : onSelectTrack(ptr.id)}
+                  title="Focus this track to inspect & edit (keeps all project tracks selected)"
+                >
+                  <span class="swatch" style="background:{ptr.color || '#38bdf8'}"></span>
+                  <span class="ellipsis">{ptr.name}</span>
+                  {#if ptr.track_role && ptr.track_role !== 'main'}
+                    <span
+                      class="role-badge"
+                      style="border-color:{rm.color};color:{rm.color}"
+                    >
+                      {rm.short}
+                    </span>
+                  {/if}
+                  <span class="muted small">{formatDist(ptr.distance_m)}</span>
+                </button>
+              {/each}
+            </div>
+            <div class="btn-wrap">
+              <button
+                class="small primary"
+                onclick={() => onAddVariantToTrip(activeTrip.trip.id, 'shortcut')}
+              >
+                + Shortcut / Alt
+              </button>
+              <a class="btn-link small" href="/api/trips/{activeTrip.trip.id}/download?mode=zip">
+                ⬇ ZIP
+              </a>
+              <a
+                class="btn-link small"
+                href="/api/trips/{activeTrip.trip.id}/download?mode=combined"
+              >
+                ⬇ Combined GPX
+              </a>
+              <button
+                class="small"
+                onclick={() => onCopyTripShare(activeTrip.trip.id)}
+                title="Copy all project GPX files into {shareDir}"
+              >
+                📤 Share Copy
+              </button>
+              <button class="small danger" onclick={() => onDeleteTrip(activeTrip.trip.id)}>
+                Delete
+              </button>
+            </div>
+          </div>
+        {/if}
+
+        <!-- Active / Focused Track editor card -->
+        {#if activeTrack}
+          <div class="card" class:active-card={!activeTrip} class:focused-track-card={Boolean(activeTrip)}>
+            <div class="row-between">
+              <span class="sec-label" style="margin:0">
+                {activeTrip ? 'Editing Track' : 'Selected Track'}
+              </span>
               <span class="chip">{activeTrack.status}</span>
+            </div>
+            <div class="rename-row">
+              <input
+                type="text"
+                class="rename-input"
+                value={trackNameDraft}
+                oninput={(e) => {
+                  trackNameDraft = e.currentTarget.value;
+                  trackNameDirty = true;
+                }}
+                onblur={commitTrackRename}
+                onkeydown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.currentTarget.blur();
+                  } else if (e.key === 'Escape') {
+                    trackNameDraft = activeTrack.name;
+                    trackNameDirty = false;
+                    e.currentTarget.blur();
+                  }
+                }}
+                title="Rename track"
+              />
+              {#if trackNameDirty && trackNameDraft.trim() && trackNameDraft.trim() !== activeTrack.name}
+                <button class="small primary" onclick={commitTrackRename}>Save</button>
+              {/if}
             </div>
             <div class="muted small">
               {activeTrack.country} · {formatDist(activeTrack.distance_m)}
@@ -623,48 +755,6 @@
               <button class="small" onclick={() => onReverseTrack(activeTrack.id)}>⇄ Reverse</button>
               <button class="small" onclick={() => onSimplifyTrack(activeTrack.id)}>≈ Simplify</button>
               <button class="small danger" onclick={() => onDeleteTrack(activeTrack.id)}>Delete</button>
-            </div>
-          </div>
-        {/if}
-
-        {#if activeTrip}
-          <div class="card active-card">
-            <div class="row-between">
-              <strong class="ellipsis">🗺 {activeTrip.trip.name}</strong>
-              <span class="chip">{activeTrip.tracks.length} tracks</span>
-            </div>
-            <div class="muted small">
-              {activeTrip.trip.country}
-              {activeTrip.trip.trip_date ? `· ${activeTrip.trip.trip_date}` : ''}
-              · {formatDist(activeTrip.trip.total_distance_m)}
-              · +{formatEle(activeTrip.trip.total_ascent_m)}
-            </div>
-            <div class="btn-wrap">
-              <button
-                class="small primary"
-                onclick={() => onAddVariantToTrip(activeTrip.trip.id, 'shortcut')}
-              >
-                + Shortcut / Alt
-              </button>
-              <a class="btn-link small" href="/api/trips/{activeTrip.trip.id}/download?mode=zip">
-                ⬇ ZIP
-              </a>
-              <a
-                class="btn-link small"
-                href="/api/trips/{activeTrip.trip.id}/download?mode=combined"
-              >
-                ⬇ Combined GPX
-              </a>
-              <button
-                class="small"
-                onclick={() => onCopyTripShare(activeTrip.trip.id)}
-                title="Copy all trip GPX files into {shareDir}"
-              >
-                📤 Share Copy
-              </button>
-              <button class="small danger" onclick={() => onDeleteTrip(activeTrip.trip.id)}>
-                Delete
-              </button>
             </div>
           </div>
         {/if}
@@ -727,7 +817,10 @@
                               <button
                                 class="day-row"
                                 class:selected={activeTrack?.id === dtr.id}
-                                onclick={() => onSelectTrack(dtr.id)}
+                                onclick={() =>
+                                  activeTrip?.trip.id === tp.id && onFocusProjectTrack
+                                    ? onFocusProjectTrack(dtr.id)
+                                    : onSelectTrack(dtr.id)}
                               >
                                 <span class="swatch" style="background:{dtr.color || '#38bdf8'}"></span>
                                 <span class="ellipsis">{dtr.name}</span>
@@ -902,7 +995,7 @@
           >
             <option value="">Standalone (auto country folder)</option>
             {#each trips as tp}
-              <option value={String(tp.id)}>Attach to Trip: {tp.name} ({tp.country})</option>
+              <option value={String(tp.id)}>Attach to Project: {tp.name} ({tp.country})</option>
             {/each}
           </select>
 
@@ -966,7 +1059,7 @@
                   extraSaveDir: alsoSaveToShare ? shareDir.trim() : '',
                 })}
             >
-              {planTripId ? 'Save into Trip' : 'Save to Archive'}
+              {planTripId ? 'Save into Project' : 'Save to Archive'}
             </button>
           </div>
           <button
@@ -993,10 +1086,10 @@
       {:else if tab === 'waypoints'}
         <div class="stack">
           <div class="card">
-            <div class="sec-label">Add Waypoint to Active Trip / Track</div>
+            <div class="sec-label">Add Waypoint to Active Project / Track</div>
             {#if !hasWaypointTarget}
               <div class="muted small">
-                Select a track/trip in <strong>Archive</strong> or switch to <strong>Plan</strong> to
+                Select a project/track in <strong>Archive</strong> or switch to <strong>Plan</strong> to
                 attach waypoints.
               </div>
             {:else}
@@ -1032,9 +1125,9 @@
           </div>
 
           <!-- Active waypoints list -->
-          <div class="sec-label">Trip / Track Waypoints ({activeWaypoints.length})</div>
+          <div class="sec-label">Project / Track Waypoints ({activeWaypoints.length})</div>
           {#if activeWaypoints.length === 0}
-            <div class="muted small">No waypoints on current track/trip yet.</div>
+            <div class="muted small">No waypoints on current project/track yet.</div>
           {:else}
             <div class="wpt-list">
               {#each activeWaypoints as w, idx}
@@ -1408,6 +1501,34 @@
   .active-card {
     border-color: rgba(56, 189, 248, 0.5);
     background: rgba(2, 132, 199, 0.14);
+  }
+
+  .focused-track-card {
+    border-color: rgba(148, 163, 184, 0.35);
+    background: rgba(15, 23, 42, 0.72);
+  }
+
+  .proj-track-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    max-height: 155px;
+    overflow-y: auto;
+    padding: 4px;
+    border-radius: 7px;
+    background: rgba(15, 23, 42, 0.52);
+    border: 1px solid var(--border);
+  }
+
+  .rename-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .rename-input {
+    font-weight: 600;
+    padding: 4px 7px !important;
   }
 
   .sec-label {

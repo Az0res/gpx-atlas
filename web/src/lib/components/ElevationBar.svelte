@@ -481,7 +481,13 @@
         <button class="icon-btn" onclick={() => (collapsed = !collapsed)} title="Collapse chart">
           {collapsed ? '▲' : '▼'}
         </button>
-        <button class="icon-btn" onclick={onClose} title="Close elevation bar">✕</button>
+        <button
+          class="icon-btn"
+          onclick={onClose}
+          title="Hide elevation profile (keeps track selected)"
+        >
+          ✕
+        </button>
       </div>
     </div>
 
@@ -531,7 +537,7 @@
             <div class="split-save-row">
               <input
                 type="text"
-                placeholder="Trip name (e.g. Karwendel Traverse)"
+                placeholder="Project name (e.g. Karwendel Traverse)"
                 bind:value={tripName}
               />
               <input
@@ -553,7 +559,7 @@
                 {/each}
               </select>
               <button class="success" disabled={savingSplit} onclick={submitSplitTrip}>
-                {savingSplit ? 'Saving…' : `Save ${daySegments.length}-Day Trip`}
+                {savingSplit ? 'Saving…' : `Save ${daySegments.length}-Day Project`}
               </button>
             </div>
             <div class="split-share-row small">

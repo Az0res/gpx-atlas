@@ -641,8 +641,14 @@ func (s *Server) handleUpdateTrack(w http.ResponseWriter, r *http.Request) {
 	color := tr.Color
 	if req.Color != nil && *req.Color != "" {
 		color = *req.Color
-	} else if req.TrackRole != nil && trackRole != "main" {
-		color = importer.RoleColor(trackRole)
+	} else if req.TrackRole != nil {
+		if trackRole != "main" {
+			color = importer.RoleColor(trackRole)
+		} else if tr.DayOrder != nil {
+			color = importer.DayColor(*tr.DayOrder)
+		} else {
+			color = importer.DefaultActivityColor(actType, status)
+		}
 	}
 
 	// Update GPX XML metadata on disk too

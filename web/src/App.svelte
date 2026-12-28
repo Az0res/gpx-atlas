@@ -64,8 +64,8 @@
   let activeTripDaysCoords = $state<
     { id: number; name: string; color: string; role?: string; lines: [number, number][][] }[]
   >([]);
+  let elevationOpen = $state(true);
   let selectionIsManual = $state(false);
-  let dismissedTopKey = $state<string | null>(null);
   let lastAutoRequestedKey = '';
   let selectSeq = 0;
   let shareDir = $state<string>(
@@ -199,10 +199,14 @@
 
   const activeWaypoints = $derived.by<Waypoint[]>(() => {
     if (activeTab === 'plan') return plannerWaypoints;
-    if (activeTrackDetail) return activeTrackDetail.waypoints;
     if (activeTripDetail) return activeTripDetail.waypoints;
+    if (activeTrackDetail) return activeTrackDetail.waypoints;
     return plannerWaypoints;
   });
+
+  const activeElevationStats = $derived(
+    activePoints.length >= 2 ? computeSegmentStats(activePoints) : null,
+  );
 
   const interactionMode = $derived.by<'browse' | 'plan' | 'waypoint' | 'split'>(() => {
     if (addingWaypointMode) return 'waypoint';
@@ -217,9 +221,9 @@
 
   const targetLabel = $derived.by(() => {
     if (activeTab === 'plan') return 'Planned Route';
-    if (activeTripDetail) return activeTripDetail.trip.name;
     if (activeTrackDetail) return activeTrackDetail.track.name;
-    return 'Trip';
+    if (activeTripDetail) return activeTripDetail.trip.name;
+    return 'Project';
   });
 
   async function refreshAll() {
@@ -315,7 +319,47 @@
     return () => window.removeEventListener('keydown', onKey);
   });
 
-  // --- Track & Trip selection ---
+  // --- Track & Project selection ---
+
+  function buildProjectTrackCoords(projectTracks: Track[]) {
+    const featById = new Map<number, [number, number][][]>();
+    for (const f of allTracksGeoJSON.features) {
+      if (f.geometry.type === 'LineString') {
+        featById.set(Number(f.id), [f.geometry.coordinates as [number, number][]]);
+      } else if (f.geometry.type === 'MultiLineString') {
+        featById.set(Number(f.id), f.geometry.coordinates as [number, number][][]);
+      }
+    }
+    return projectTracks.map((tr) => ({
+      id: tr.id,
+      name: tr.name,
+      color: tr.color || '#38bdf8',
+      role: tr.track_role,
+      lines: featById.get(tr.id) ?? [],
+    }));
+  }
+
+  function pickDefaultProjectTrack(projectTracks: Track[]): Track | null {
+    if (projectTracks.length === 0) return null;
+    return projectTracks.find((tr) => !tr.track_role || tr.track_role === 'main') ?? projectTracks[0];
+  }
+
+  function fitTracksBounds(list: Track[]) {
+    let minLon = Infinity,
+      minLat = Infinity,
+      maxLon = -Infinity,
+      maxLat = -Infinity;
+    for (const tr of list) {
+      if (!tr.min_lon && !tr.max_lon && !tr.min_lat && !tr.max_lat) continue;
+      if (tr.min_lon < minLon) minLon = tr.min_lon;
+      if (tr.min_lat < minLat) minLat = tr.min_lat;
+      if (tr.max_lon > maxLon) maxLon = tr.max_lon;
+      if (tr.max_lat > maxLat) maxLat = tr.max_lat;
+    }
+    if (Number.isFinite(minLon)) {
+      mapRef?.fitBounds(minLon, minLat, maxLon, maxLat);
+    }
+  }
 
   async function handleSelectTrack(
     id: number,
@@ -329,7 +373,6 @@
       if (seq !== selectSeq) return;
       selectionIsManual = manual;
       if (manual) {
-        dismissedTopKey = null;
         lastAutoRequestedKey = '';
       }
       activeTrackDetail = detail;
@@ -344,8 +387,34 @@
       ) {
         tracks = tracks.map((t) => (t.id === detail.track.id ? detail.track : t));
       }
-      activeTripDetail = null;
-      activeTripDaysCoords = [];
+
+      // If this track belongs to a Project, keep (or load) the entire Project active alongside the focused track!
+      const parentTripId = detail.track.trip_id ?? null;
+      if (parentTripId) {
+        if (activeTripDetail?.trip.id !== parentTripId) {
+          try {
+            const proj = await api.getTrip(parentTripId);
+            if (seq !== selectSeq) return;
+            activeTripDetail = proj;
+            activeTripDaysCoords = buildProjectTrackCoords(proj.tracks);
+          } catch {
+            // Keep focused track even if project fetch fails
+          }
+        } else {
+          // Ensure project track metadata stays synced with freshly loaded track
+          activeTripDetail = {
+            ...activeTripDetail,
+            tracks: activeTripDetail.tracks.map((t) =>
+              t.id === detail.track.id ? detail.track : t,
+            ),
+          };
+          activeTripDaysCoords = buildProjectTrackCoords(activeTripDetail.tracks);
+        }
+      } else {
+        activeTripDetail = null;
+        activeTripDaysCoords = [];
+      }
+
       splitMode = false;
       splitIndices = [];
       selectionRange = null;
@@ -364,7 +433,7 @@
 
   async function handleSelectTrip(
     id: number,
-    opts: { fit?: boolean; manual?: boolean } = {},
+    opts: { fit?: boolean; manual?: boolean; focusTrackId?: number | null } = {},
   ) {
     const fit = opts.fit ?? true;
     const manual = opts.manual ?? true;
@@ -374,51 +443,40 @@
       if (seq !== selectSeq) return;
       selectionIsManual = manual;
       if (manual) {
-        dismissedTopKey = null;
         lastAutoRequestedKey = '';
       }
       activeTripDetail = detail;
-      activeTrackDetail = null;
+      activeTripDaysCoords = buildProjectTrackCoords(detail.tracks);
       splitMode = false;
       splitIndices = [];
       selectionRange = null;
+      hoverIndex = null;
 
-      // Build day geometries from loaded GeoJSON (supporting both LineString and MultiLineString)
-      const featById = new Map<number, [number, number][][]>();
-      for (const f of allTracksGeoJSON.features) {
-        if (f.geometry.type === 'LineString') {
-          featById.set(Number(f.id), [f.geometry.coordinates as [number, number][]]);
-        } else if (f.geometry.type === 'MultiLineString') {
-          featById.set(Number(f.id), f.geometry.coordinates as [number, number][][]);
-        }
-      }
-      activeTripDaysCoords = detail.tracks.map((tr) => ({
-        id: tr.id,
-        name: tr.name,
-        color: tr.color || '#38bdf8',
-        role: tr.track_role,
-        lines: featById.get(tr.id) ?? [],
-      }));
-
+      // Fit to full project bounds first when explicitly opened
       if (fit) {
-        let minLon = Infinity,
-          minLat = Infinity,
-          maxLon = -Infinity,
-          maxLat = -Infinity;
-        for (const tr of detail.tracks) {
-          if (tr.min_lon < minLon) minLon = tr.min_lon;
-          if (tr.min_lat < minLat) minLat = tr.min_lat;
-          if (tr.max_lon > maxLon) maxLon = tr.max_lon;
-          if (tr.max_lat > maxLat) maxLat = tr.max_lat;
+        fitTracksBounds(detail.tracks);
+      }
+
+      // Auto-focus requested track or first main track in the project (keeping all project tracks selected!)
+      const focusTarget =
+        (opts.focusTrackId
+          ? detail.tracks.find((tr) => tr.id === opts.focusTrackId)
+          : null) ?? pickDefaultProjectTrack(detail.tracks);
+      if (focusTarget) {
+        try {
+          const trackDetail = await api.getTrack(focusTarget.id);
+          if (seq !== selectSeq) return;
+          activeTrackDetail = trackDetail;
+        } catch {
+          if (seq === selectSeq) activeTrackDetail = null;
         }
-        if (Number.isFinite(minLon)) {
-          mapRef?.fitBounds(minLon, minLat, maxLon, maxLat);
-        }
+      } else {
+        activeTrackDetail = null;
       }
     } catch (err) {
       if (seq === selectSeq) {
         if (!manual) lastAutoRequestedKey = '';
-        notify(`Could not open trip: ${(err as Error).message}`);
+        notify(`Could not open project: ${(err as Error).message}`);
       }
     }
   }
@@ -434,26 +492,16 @@
     if (activeTab === 'plan' || addingWaypointMode || splitMode) return;
 
     const topKey = `${top.kind}:${top.id}`;
-    const currentKey = activeTrackDetail
-      ? `track:${activeTrackDetail.track.id}`
-      : activeTripDetail
-        ? `trip:${activeTripDetail.trip.id}`
-        : '';
+    const currentTripKey = activeTripDetail ? `trip:${activeTripDetail.trip.id}` : '';
+    const currentTrackKey = activeTrackDetail ? `track:${activeTrackDetail.track.id}` : '';
+    const hasCurrent = Boolean(currentTripKey || currentTrackKey);
 
     // Respect an explicit user click while that item remains visible in the list
-    if (selectionIsManual && currentKey && activeVisible) {
+    if (selectionIsManual && hasCurrent && activeVisible) {
       return;
     }
 
-    // If user dismissed the elevation bar for this exact top item, wait until the top item changes
-    if (!currentKey && dismissedTopKey === topKey) {
-      return;
-    }
-    if (dismissedTopKey && dismissedTopKey !== topKey) {
-      dismissedTopKey = null;
-    }
-
-    if (currentKey === topKey || lastAutoRequestedKey === topKey) {
+    if (currentTripKey === topKey || currentTrackKey === topKey || lastAutoRequestedKey === topKey) {
       return;
     }
 
@@ -467,16 +515,26 @@
 
   async function handleDeleteTrack(id: number) {
     if (!confirm('Delete this GPX track from disk and archive?')) return;
+    const parentTripId =
+      activeTrackDetail?.track.id === id
+        ? (activeTrackDetail.track.trip_id ?? activeTripDetail?.trip.id ?? null)
+        : (activeTripDetail?.trip.id ?? null);
     try {
       await api.deleteTrack(id);
       if (activeTrackDetail?.track.id === id) {
         activeTrackDetail = null;
-        selectionIsManual = false;
-        dismissedTopKey = null;
-        lastAutoRequestedKey = '';
       }
       notify('Track deleted');
       await refreshAll();
+      // If deleted track belonged to an open project that still has tracks, stay inside that project
+      if (parentTripId && trips.some((tp) => tp.id === parentTripId)) {
+        await handleSelectTrip(parentTripId, { fit: false, manual: true });
+      } else if (!activeTrackDetail) {
+        activeTripDetail = null;
+        activeTripDaysCoords = [];
+        selectionIsManual = false;
+        lastAutoRequestedKey = '';
+      }
     } catch (err) {
       notify(`Delete failed: ${(err as Error).message}`);
     }
@@ -487,7 +545,7 @@
       await api.reverseTrack(id);
       notify('Track reversed');
       await refreshAll();
-      await handleSelectTrack(id);
+      await handleSelectTrack(id, { fit: false, manual: true });
     } catch (err) {
       notify(`Reverse failed: ${(err as Error).message}`);
     }
@@ -498,27 +556,27 @@
       const res = await api.simplifyTrack(id);
       notify(`Simplified: ${res.points_before} → ${res.points_after} pts`);
       await refreshAll();
-      await handleSelectTrack(id);
+      await handleSelectTrack(id, { fit: false, manual: true });
     } catch (err) {
       notify(`Simplify failed: ${(err as Error).message}`);
     }
   }
 
   async function handleDeleteTrip(id: number) {
-    if (!confirm('Delete this trip and all its day GPX files from disk?')) return;
+    if (!confirm('Delete this project and all its GPX tracks from disk?')) return;
     try {
       await api.deleteTrip(id);
       if (activeTripDetail?.trip.id === id) {
         activeTripDetail = null;
         activeTripDaysCoords = [];
+        activeTrackDetail = null;
         selectionIsManual = false;
-        dismissedTopKey = null;
         lastAutoRequestedKey = '';
       }
-      notify('Trip deleted');
+      notify('Project deleted');
       await refreshAll();
     } catch (err) {
-      notify(`Delete trip failed: ${(err as Error).message}`);
+      notify(`Delete project failed: ${(err as Error).message}`);
     }
   }
 
@@ -729,8 +787,10 @@
       activity: tr.activity_type || 'hiking',
     };
     activeTrackDetail = null;
-    activeTripDetail = null;
-    activeTripDaysCoords = [];
+    if (!tr.trip_id) {
+      activeTripDetail = null;
+      activeTripDaysCoords = [];
+    }
     splitMode = false;
     splitIndices = [];
     activeTab = 'plan';
@@ -800,14 +860,20 @@
 
   async function handleUpdateTrackMeta(
     id: number,
-    patch: { activity_type?: string; track_role?: TrackRole },
+    patch: { name?: string; activity_type?: string; track_role?: TrackRole },
   ) {
     try {
       await api.updateTrack(id, patch);
       notify('Track updated');
       await refreshAll();
-      if (activeTrackDetail?.track.id === id) {
-        await handleSelectTrack(id);
+      if (activeTripDetail && activeTripDetail.tracks.some((t) => t.id === id)) {
+        await handleSelectTrip(activeTripDetail.trip.id, {
+          fit: false,
+          manual: true,
+          focusTrackId: id,
+        });
+      } else if (activeTrackDetail?.track.id === id) {
+        await handleSelectTrack(id, { fit: false, manual: true });
       }
     } catch (err) {
       notify(`Update failed: ${(err as Error).message}`);
@@ -838,12 +904,30 @@
     }
   }
 
+  async function handlePlanTripIdChange(tid: number | null) {
+    planTripId = tid;
+    if (!tid) {
+      activeTripDetail = null;
+      activeTripDaysCoords = [];
+      return;
+    }
+    if (activeTripDetail?.trip.id !== tid) {
+      try {
+        const detail = await api.getTrip(tid);
+        activeTripDetail = detail;
+        activeTripDaysCoords = buildProjectTrackCoords(detail.tracks);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   function handleAddVariantToTrip(tripId: number, role: TrackRole) {
     planTripId = tripId;
     planRole = role;
     activeTab = 'plan';
     activeTrackDetail = null;
-    notify(`Drawing ${role} for trip — click map to build route`);
+    notify(`Drawing ${role} for project — click map to build route`);
   }
 
   async function handleSavePlanned(opts: {
@@ -882,6 +966,7 @@
       if (opts.downloadAfter) {
         window.open(`/api/tracks/${saved.id}/download`, '_blank');
       }
+      const savedTripId = opts.tripId;
       plannerNodes = [];
       plannerSegments = [];
       plannerWaypoints = [];
@@ -890,7 +975,11 @@
       planTripId = null;
       activeTab = 'archive';
       await refreshAll();
-      await handleSelectTrack(saved.id);
+      if (savedTripId) {
+        await handleSelectTrip(savedTripId, { fit: false, manual: true, focusTrackId: saved.id });
+      } else {
+        await handleSelectTrack(saved.id);
+      }
     } catch (err) {
       notify(`Save failed: ${(err as Error).message}`);
     }
@@ -1010,7 +1099,8 @@
           ...activeTrackDetail,
           waypoints: [...activeTrackDetail.waypoints, created],
         };
-      } else if (activeTripDetail) {
+      }
+      if (activeTripDetail) {
         activeTripDetail = {
           ...activeTripDetail,
           waypoints: [...activeTripDetail.waypoints, created],
@@ -1234,6 +1324,7 @@
     {activePoints}
     {activeWaypoints}
     activeTripDays={activeTripDaysCoords}
+    activeTrackId={activeTrackDetail?.track.id ?? null}
     pois={discoveredPOIs}
     {interactionMode}
     {plannerNodes}
@@ -1249,6 +1340,7 @@
     {newWptName}
     {newWptDesc}
     onSelectTrack={handleSelectTrack}
+    onFocusProjectTrack={(id) => handleSelectTrack(id, { fit: false, manual: true })}
     onMapClickPlan={handleMapClickPlan}
     onMovePlannerNode={handleMovePlannerNode}
     onRemovePlannerNode={handleRemovePlannerNode}
@@ -1313,11 +1405,11 @@
     onFilterChange={(f) => {
       filters = f;
       selectionIsManual = false;
-      dismissedTopKey = null;
       lastAutoRequestedKey = '';
       void refreshFilteredTracks();
     }}
     onSelectTrack={handleSelectTrack}
+    onFocusProjectTrack={(id) => handleSelectTrack(id, { fit: false, manual: true })}
     onSelectTrip={handleSelectTrip}
     onAutoSelectCandidate={handleAutoSelectCandidate}
     onUpdateTrackMeta={handleUpdateTrackMeta}
@@ -1330,6 +1422,7 @@
     onCopyTripShare={handleCopyTripShare}
     onAddVariantToTrip={handleAddVariantToTrip}
     onStartSplitActive={() => {
+      elevationOpen = true;
       splitMode = true;
       splitIndices = [];
     }}
@@ -1337,13 +1430,14 @@
     onRoutingModeChange={(m) => (routingMode = m)}
     onRoutingProfileChange={(p) => (routingProfile = p)}
     onPlanRoleChange={(r) => (planRole = r)}
-    onPlanTripIdChange={(tid) => (planTripId = tid)}
+    onPlanTripIdChange={handlePlanTripIdChange}
     onUndo={handleUndo}
     onRedo={handleRedo}
     onReversePlanned={handleReversePlanned}
     onClearPlanned={handleClearPlanned}
     onSavePlanned={handleSavePlanned}
     onSplitPlanned={() => {
+      elevationOpen = true;
       splitMode = true;
       splitIndices = [];
     }}
@@ -1375,7 +1469,7 @@
     onchange={(next) => (overlays = next)}
   />
 
-  {#if activePoints.length >= 2}
+  {#if activePoints.length >= 2 && elevationOpen}
     <ElevationBar
       title={activeTitle}
       points={activePoints}
@@ -1401,14 +1495,26 @@
         splitMode = false;
         splitIndices = [];
         selectionRange = null;
-        if (activeTrackDetail) {
-          dismissedTopKey = `track:${activeTrackDetail.track.id}`;
-          lastAutoRequestedKey = '';
-          selectionIsManual = false;
-          activeTrackDetail = null;
-        }
+        hoverIndex = null;
+        elevationOpen = false;
       }}
     />
+  {:else if activePoints.length >= 2 && !elevationOpen}
+    <button
+      class="ele-reopen-pill"
+      onclick={() => (elevationOpen = true)}
+      title="Show elevation profile"
+    >
+      <span>📈 Elevation</span>
+      {#if activeElevationStats}
+        <span class="muted small">
+          {Math.round(activeElevationStats.distanceM / 100) / 10} km
+          {#if activeElevationStats.hasEle}
+            · +{Math.round(activeElevationStats.ascentM)} m
+          {/if}
+        </span>
+      {/if}
+    </button>
   {/if}
 
   <!-- Floating mode banner when clicking map does something special -->
@@ -1497,6 +1603,27 @@
     font-weight: 500;
     max-width: min(92vw, 460px);
     text-align: center;
+  }
+
+  .ele-reopen-pill {
+    position: absolute;
+    left: 50%;
+    transform: translateX(-50%);
+    bottom: 14px;
+    z-index: 21;
+    background: var(--panel);
+    backdrop-filter: blur(8px);
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    border-radius: 999px;
+    padding: 6px 13px;
+    box-shadow: var(--shadow);
+    font-weight: 600;
+    font-size: 12px;
+  }
+
+  .ele-reopen-pill:hover {
+    border-color: var(--accent);
+    background: rgba(15, 23, 42, 0.98);
   }
 
   @media (max-width: 900px) {

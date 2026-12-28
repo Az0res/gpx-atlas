@@ -34,6 +34,7 @@
       role?: string;
       lines: [number, number][][];
     }[];
+    activeTrackId?: number | null;
     pois: POI[];
     interactionMode: 'browse' | 'plan' | 'waypoint' | 'split';
     plannerNodes: RouteNode[];
@@ -49,6 +50,7 @@
     newWptName?: string;
     newWptDesc?: string;
     onSelectTrack: (trackId: number) => void;
+    onFocusProjectTrack?: (trackId: number) => void;
     onMapClickPlan: (lat: number, lon: number) => void;
     onMovePlannerNode: (index: number, lat: number, lon: number) => void;
     onRemovePlannerNode?: (index: number) => void;
@@ -88,6 +90,7 @@
     activePoints,
     activeWaypoints,
     activeTripDays = [],
+    activeTrackId = null,
     pois,
     interactionMode,
     plannerNodes,
@@ -103,6 +106,7 @@
     newWptName = '',
     newWptDesc = '',
     onSelectTrack,
+    onFocusProjectTrack,
     onMapClickPlan,
     onMovePlannerNode,
     onRemovePlannerNode,
@@ -242,6 +246,10 @@
           type: 'geojson',
           data: { type: 'FeatureCollection', features: [] },
         },
+        'project-tracks': {
+          type: 'geojson',
+          data: { type: 'FeatureCollection', features: [] },
+        },
         'active-segments': {
           type: 'geojson',
           data: { type: 'FeatureCollection', features: [] },
@@ -336,14 +344,50 @@
           },
         },
         {
+          id: 'project-tracks-casing',
+          type: 'line',
+          source: 'project-tracks',
+          layout: { 'line-join': 'round', 'line-cap': 'round' },
+          paint: {
+            'line-color': '#0f172a',
+            'line-width': 6.5,
+            'line-opacity': 0.72,
+          },
+        },
+        {
+          id: 'project-tracks-solid',
+          type: 'line',
+          source: 'project-tracks',
+          filter: ['!=', ['get', 'mode'], 'direct'],
+          layout: { 'line-join': 'round', 'line-cap': 'round' },
+          paint: {
+            'line-color': ['coalesce', ['get', 'color'], '#38bdf8'],
+            'line-width': 4,
+            'line-opacity': 0.88,
+          },
+        },
+        {
+          id: 'project-tracks-dashed',
+          type: 'line',
+          source: 'project-tracks',
+          filter: ['==', ['get', 'mode'], 'direct'],
+          layout: { 'line-join': 'round', 'line-cap': 'round' },
+          paint: {
+            'line-color': ['coalesce', ['get', 'color'], '#f59e0b'],
+            'line-width': 3.8,
+            'line-dasharray': [2, 1.8],
+            'line-opacity': 0.94,
+          },
+        },
+        {
           id: 'active-segments-casing',
           type: 'line',
           source: 'active-segments',
           layout: { 'line-join': 'round', 'line-cap': 'round' },
           paint: {
-            'line-color': '#0f172a',
-            'line-width': 7.5,
-            'line-opacity': 0.82,
+            'line-color': '#ffffff',
+            'line-width': 8.5,
+            'line-opacity': 0.88,
           },
         },
         {
@@ -488,8 +532,14 @@
       bboxTimer = setTimeout(emitBBox, 260);
     });
 
-    // Cursor hints on hover over GPX tracks
-    for (const lid of ['all-gpx-solid', 'all-gpx-planned', 'all-gpx-variants']) {
+    // Cursor hints on hover over GPX and open-project tracks
+    for (const lid of [
+      'all-gpx-solid',
+      'all-gpx-planned',
+      'all-gpx-variants',
+      'project-tracks-solid',
+      'project-tracks-dashed',
+    ]) {
       map.on('mouseenter', lid, () => {
         if (map && interactionMode === 'browse') map.getCanvas().style.cursor = 'pointer';
       });
@@ -524,7 +574,24 @@
         return;
       }
 
-      // Browse mode: check if user clicked an archived/planned GPX line
+      // Browse mode: first check if user clicked a sibling track inside the currently open Project -> focus it directly!
+      const projFeats = map.queryRenderedFeatures(e.point, {
+        layers: ['project-tracks-solid', 'project-tracks-dashed'],
+      });
+      if (projFeats.length > 0 && onFocusProjectTrack) {
+        const sibling = projFeats.find((f) => {
+          const id = Number((f.properties as Record<string, unknown>)?.id);
+          return Number.isFinite(id) && id > 0 && id !== activeTrackId;
+        });
+        if (sibling) {
+          const pid = Number((sibling.properties as Record<string, unknown>).id);
+          closeActivePopup();
+          onFocusProjectTrack(pid);
+          return;
+        }
+      }
+
+      // Otherwise check if user clicked an archived/planned GPX line
       const feats = map.queryRenderedFeatures(e.point, {
         layers: ['all-gpx-solid', 'all-gpx-planned', 'all-gpx-variants'],
       });
@@ -672,7 +739,33 @@
     return groups.filter((g) => g.coords.length >= 2);
   }
 
-  // Sync active route / trip / split preview segments
+  // Sync all tracks belonging to the currently open Project (stays visible while focusing/editing one track or drawing variants)
+  $effect(() => {
+    if (!map || !mapReady) return;
+    const features: GeoJSON.Feature[] = [];
+    for (const day of activeTripDays) {
+      for (const coords of day.lines) {
+        if (coords.length < 2) continue;
+        features.push({
+          type: 'Feature',
+          properties: {
+            id: day.id,
+            name: day.name,
+            mode: day.role && day.role !== 'main' ? 'direct' : 'follow',
+            color: day.color,
+          },
+          geometry: {
+            type: 'LineString',
+            coordinates: coords,
+          },
+        });
+      }
+    }
+    const src = map.getSource('project-tracks') as maplibregl.GeoJSONSource | undefined;
+    src?.setData({ type: 'FeatureCollection', features });
+  });
+
+  // Sync focused route / planner / split preview segments (rendered on top of project tracks)
   $effect(() => {
     if (!map || !mapReady) return;
     const features: GeoJSON.Feature[] = [];
@@ -694,6 +787,13 @@
         });
       }
     } else if (activePoints.length >= 2) {
+      const focusedMeta = activeTrackId
+        ? activeTripDays.find((d) => d.id === activeTrackId)
+        : undefined;
+      const focusedMode =
+        focusedMeta?.role && focusedMeta.role !== 'main' ? 'direct' : 'follow';
+      const focusedColor = focusedMeta?.color || '#38bdf8';
+
       if (splitIndices.length > 0) {
         const sorted = [...splitIndices]
           .filter((i) => i > 0 && i < activePoints.length - 1)
@@ -720,29 +820,12 @@
           features.push({
             type: 'Feature',
             properties: {
-              mode: 'follow',
-              color: multiSeg ? DAY_PALETTE[idx % DAY_PALETTE.length] : '#38bdf8',
+              mode: focusedMode,
+              color: multiSeg ? DAY_PALETTE[idx % DAY_PALETTE.length] : focusedColor,
             },
             geometry: { type: 'LineString', coordinates: g.coords },
           });
         });
-      }
-    } else if (activeTripDays.length > 0) {
-      for (const day of activeTripDays) {
-        for (const coords of day.lines) {
-          if (coords.length < 2) continue;
-          features.push({
-            type: 'Feature',
-            properties: {
-              mode: day.role && day.role !== 'main' ? 'direct' : 'follow',
-              color: day.color,
-            },
-            geometry: {
-              type: 'LineString',
-              coordinates: coords,
-            },
-          });
-        }
       }
     }
 
