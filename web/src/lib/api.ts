@@ -211,18 +211,21 @@ export const api = {
   nearbyPOIs: (
     lat: number,
     lon: number,
-    opts?: { radius?: number; limit?: number; excludeWptId?: number },
+    opts?: { radius?: number; limit?: number; excludeWptId?: number; autoExpand?: boolean },
   ) => {
     const q = new URLSearchParams({
       lat: lat.toFixed(6),
       lon: lon.toFixed(6),
       radius: String(opts?.radius ?? 500),
       limit: String(opts?.limit ?? 3),
+      auto_expand: opts?.autoExpand === false ? '0' : '1',
     });
     if (opts?.excludeWptId && opts.excludeWptId > 0) {
       q.set('exclude_wpt_id', String(opts.excludeWptId));
     }
-    return jsonFetch<{ pois: POI[]; notice?: string }>(`/api/pois/nearby?${q.toString()}`);
+    return jsonFetch<{ pois: POI[]; radius_m?: number; notice?: string }>(
+      `/api/pois/nearby?${q.toString()}`,
+    );
   },
 
   geocode: (query: string, lat?: number, lon?: number) => {

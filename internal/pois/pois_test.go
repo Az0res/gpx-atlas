@@ -76,9 +76,12 @@ func TestQueryNearbyReturnsTop3Within500mDeduplicated(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, notice, err := svc.QueryNearby(68.11378, 27.43148, 500, 3, selfID)
+	got, effRadius, notice, err := svc.QueryNearby(68.11378, 27.43148, 500, 3, selfID, false)
 	if err != nil {
 		t.Fatalf("QueryNearby failed: %v", err)
+	}
+	if effRadius != 500 {
+		t.Fatalf("expected effective radius 500, got %.0f", effRadius)
 	}
 	if notice != "" {
 		t.Fatalf("unexpected notice: %q", notice)
@@ -110,6 +113,43 @@ func TestQueryNearbyReturnsTop3Within500mDeduplicated(t *testing.T) {
 	}
 }
 
+func TestQueryNearbyFinnishHutClassificationAndAutoExpand(t *testing.T) {
+	// Reproduces Sompiokota (524m, wilderness_hut + fireplace=yes + shelter_type=basic_hut) and Sompiolaavu (507m)
+	ov := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"elements": [
+				{"type":"node","id":10,"lat":68.1098475,"lon":27.4346937,"tags":{"name":"Kotakenttä","place":"locality"}},
+				{"type":"way","id":11,"center":{"lat":68.1100060,"lon":27.4383634},"tags":{"name":"Sompiolaavu","amenity":"shelter","shelter_type":"lean_to"}},
+				{"type":"way","id":12,"center":{"lat":68.1100984,"lon":27.4393641},"tags":{"name":"Sompiokota","tourism":"wilderness_hut","shelter_type":"basic_hut","fireplace":"yes"}},
+				{"type":"node","id":13,"lat":68.1105453,"lon":27.4412075,"tags":{"name":"Sompiojärven leirintäalue","tourism":"camp_site"}}
+			]
+		}`))
+	}))
+	defer ov.Close()
+
+	svc, _ := newTestPOIService(t, ov.URL, "")
+	got, effRadius, _, err := svc.QueryNearby(68.1137815, 27.4314880, 500, 3, 0, true)
+	if err != nil {
+		t.Fatalf("QueryNearby failed: %v", err)
+	}
+	if effRadius != 1000 {
+		t.Fatalf("expected auto-expanded radius 1000, got %.0f", effRadius)
+	}
+	if len(got) != 3 {
+		t.Fatalf("expected 3 POIs after auto-expand, got %d: %+v", len(got), got)
+	}
+	if got[0].Name != "Sompiolaavu" || got[0].Icon != "shelter" {
+		t.Errorf("expected Sompiolaavu (shelter) #1, got %+v", got[0])
+	}
+	if got[1].Name != "Sompiokota" || got[1].Icon != "hut" || got[1].POIType != "Wilderness Hut" {
+		t.Errorf("expected Sompiokota (hut / Wilderness Hut) #2, got %+v", got[1])
+	}
+	if got[2].Name != "Sompiojärven leirintäalue" || got[2].Icon != "camp" {
+		t.Errorf("expected Sompiojärven leirintäalue (camp) #3, got %+v", got[2])
+	}
+}
+
 func TestQueryNearbyFallsBackToPhotonWhenOverpassFails(t *testing.T) {
 	badOv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "busy", http.StatusTooManyRequests)
@@ -138,7 +178,7 @@ func TestQueryNearbyFallsBackToPhotonWhenOverpassFails(t *testing.T) {
 	defer photon.Close()
 
 	svc, _ := newTestPOIService(t, badOv.URL, photon.URL+"/api")
-	got, _, err := svc.QueryNearby(47.2692, 11.4041, 500, 3, 0)
+	got, _, _, err := svc.QueryNearby(47.2692, 11.4041, 500, 3, 0, false)
 	if err != nil {
 		t.Fatalf("QueryNearby failed: %v", err)
 	}

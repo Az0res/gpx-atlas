@@ -1575,8 +1575,9 @@ func (s *Server) handleNearbyPOIs(w http.ResponseWriter, r *http.Request) {
 			excludeWptID = v
 		}
 	}
+	autoExpand := q.Get("auto_expand") != "0"
 
-	items, notice, err := s.pois.QueryNearby(lat, lon, radius, limit, excludeWptID)
+	items, effectiveRadius, notice, err := s.pois.QueryNearby(lat, lon, radius, limit, excludeWptID, autoExpand)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1585,8 +1586,9 @@ func (s *Server) handleNearbyPOIs(w http.ResponseWriter, r *http.Request) {
 		items = []pois.POI{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"pois":   items,
-		"notice": notice,
+		"pois":     items,
+		"radius_m": effectiveRadius,
+		"notice":   notice,
 	})
 }
 

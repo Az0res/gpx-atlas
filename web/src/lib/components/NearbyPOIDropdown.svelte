@@ -21,6 +21,11 @@
     onSelect,
   }: Props = $props();
 
+  const RADIUS_CHOICES = [500, 1000, 2000] as const;
+
+  let requestedRadius = $state<number>(500);
+  let manualRadius = $state(false);
+  let effectiveRadius = $state<number>(500);
   let loading = $state(true);
   let pois = $state<POI[]>([]);
   let notice = $state('');
@@ -28,22 +33,41 @@
   let userToggled = $state(false);
   let reqSeq = 0;
 
+  // Reset manual radius override when target coordinate changes
+  let lastCoordKey = '';
+  $effect(() => {
+    const coordKey = `${lat.toFixed(6)},${lon.toFixed(6)},${excludeWptId}`;
+    if (coordKey !== lastCoordKey) {
+      lastCoordKey = coordKey;
+      requestedRadius = 500;
+      manualRadius = false;
+      userToggled = false;
+    }
+  });
+
   $effect(() => {
     const qLat = lat;
     const qLon = lon;
     const qExcl = excludeWptId;
+    const qRadius = requestedRadius;
+    const qAutoExpand = !manualRadius;
     const shouldAutoOpen = autoOpen;
     const seq = ++reqSeq;
     loading = true;
     notice = '';
     pois = [];
-    userToggled = false;
 
     api
-      .nearbyPOIs(qLat, qLon, { radius: 500, limit: 3, excludeWptId: qExcl })
+      .nearbyPOIs(qLat, qLon, {
+        radius: qRadius,
+        limit: 3,
+        excludeWptId: qExcl,
+        autoExpand: qAutoExpand,
+      })
       .then((res) => {
         if (seq !== reqSeq) return;
         pois = res.pois ?? [];
+        effectiveRadius = res.radius_m ?? qRadius;
         notice = res.notice ?? '';
         if (!userToggled) {
           open = shouldAutoOpen && pois.length > 0;
@@ -52,6 +76,7 @@
       .catch((err) => {
         if (seq !== reqSeq) return;
         pois = [];
+        effectiveRadius = qRadius;
         notice = (err as Error).message || 'POI lookup failed';
       })
       .finally(() => {
@@ -62,6 +87,17 @@
   const selectedPoi = $derived(
     selectedPoiId ? (pois.find((p) => p.id === selectedPoiId) ?? null) : null,
   );
+
+  function formatRadiusLabel(m: number): string {
+    return m >= 1000 ? `${m / 1000} km` : `${m} m`;
+  }
+
+  function setRadius(r: number) {
+    manualRadius = true;
+    requestedRadius = r;
+    userToggled = true;
+    open = true;
+  }
 
   function toggleOpen() {
     userToggled = true;
@@ -76,11 +112,31 @@
 </script>
 
 <div class="nearby-wrap">
+  <div class="radius-bar">
+    <span class="muted" style="font-size:10px">Nearby POIs</span>
+    <div class="radius-pills">
+      {#each RADIUS_CHOICES as r}
+        <button
+          type="button"
+          class="rad-pill"
+          class:active={(manualRadius ? requestedRadius : effectiveRadius) === r}
+          onclick={() => setRadius(r)}
+        >
+          {formatRadiusLabel(r)}
+        </button>
+      {/each}
+    </div>
+  </div>
+
   {#if loading}
-    <div class="nearby-status small muted">Searching POIs within 500 m…</div>
+    <div class="nearby-status small muted">
+      Searching POIs within {formatRadiusLabel(requestedRadius)}…
+    </div>
   {:else if pois.length === 0}
     <div class="nearby-status small muted">
-      {notice ? `Nearby POIs: ${notice}` : 'No POIs within 500 m'}
+      {notice
+        ? `Nearby POIs: ${notice}`
+        : `No POIs within ${formatRadiusLabel(effectiveRadius)}`}
     </div>
   {:else}
     <button
@@ -113,14 +169,14 @@
         {/if}
       {:else}
         <span class="trigger-text ellipsis">
-          Propose from nearby POI ({pois.length} ≤500 m)
+          Propose from nearby POI ({pois.length} ≤{formatRadiusLabel(effectiveRadius)})
         </span>
       {/if}
       <span class="chev">{open ? '▴' : '▾'}</span>
     </button>
 
     {#if open}
-      <div class="nearby-menu" role="group" aria-label="Closest POIs within 500m">
+      <div class="nearby-menu" role="group" aria-label="Closest POIs">
         {#each pois as p}
           {@const meta = resolveWaypointIcon(p.icon, p.category)}
           <button
@@ -166,6 +222,38 @@
     flex-direction: column;
     gap: 4px;
     width: 100%;
+  }
+
+  .radius-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .radius-pills {
+    display: inline-flex;
+    gap: 3px;
+  }
+
+  .rad-pill {
+    padding: 1px 6px;
+    font-size: 10px;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.7);
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+
+  .rad-pill:hover {
+    color: var(--text);
+  }
+
+  .rad-pill.active {
+    background: rgba(56, 189, 248, 0.22);
+    border-color: var(--accent);
+    color: #e0f2fe;
+    font-weight: 600;
   }
 
   .nearby-status {
