@@ -15,7 +15,8 @@ services:
     # build: ./src
     # image: gpx-atlas:local
     container_name: gpx-atlas
-    user: "1027:65536"
+    # Runs as container root so it can write to both /volume1/homes/javier/... and /volume2/docker/...
+    # (Synology inherited ACLs keep created .gpx files readable/editable by javier over SMB/Drive.)
     restart: always
     network_mode: bridge
     ports:
