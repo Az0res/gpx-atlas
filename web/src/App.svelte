@@ -64,6 +64,10 @@
   let activeTripDaysCoords = $state<
     { id: number; name: string; color: string; role?: string; lines: [number, number][][] }[]
   >([]);
+  let selectionIsManual = $state(false);
+  let dismissedTopKey = $state<string | null>(null);
+  let lastAutoRequestedKey = '';
+  let selectSeq = 0;
   let shareDir = $state<string>(
     typeof window !== 'undefined' ? window.localStorage.getItem('gpx-atlas-share-dir') || '' : '',
   );
@@ -313,12 +317,33 @@
 
   // --- Track & Trip selection ---
 
-  async function handleSelectTrack(id: number) {
+  async function handleSelectTrack(
+    id: number,
+    opts: { fit?: boolean; manual?: boolean } = {},
+  ) {
+    const fit = opts.fit ?? true;
+    const manual = opts.manual ?? true;
+    const seq = ++selectSeq;
     try {
       const detail = await api.getTrack(id);
+      if (seq !== selectSeq) return;
+      selectionIsManual = manual;
+      if (manual) {
+        dismissedTopKey = null;
+        lastAutoRequestedKey = '';
+      }
       activeTrackDetail = detail;
-      // Sync freshly auto-filled elevation stats back into sidebar track list if changed
-      tracks = tracks.map((t) => (t.id === detail.track.id ? detail.track : t));
+      // Sync freshly auto-filled elevation stats back into sidebar track list only if changed
+      const existing = tracks.find((t) => t.id === detail.track.id);
+      if (
+        existing &&
+        (existing.has_ele !== detail.track.has_ele ||
+          existing.ascent_m !== detail.track.ascent_m ||
+          existing.descent_m !== detail.track.descent_m ||
+          existing.distance_m !== detail.track.distance_m)
+      ) {
+        tracks = tracks.map((t) => (t.id === detail.track.id ? detail.track : t));
+      }
       activeTripDetail = null;
       activeTripDaysCoords = [];
       splitMode = false;
@@ -326,17 +351,32 @@
       selectionRange = null;
       hoverIndex = null;
       const tr = detail.track;
-      if (tr.min_lon || tr.max_lon) {
+      if (fit && (tr.min_lon || tr.max_lon)) {
         mapRef?.fitBounds(tr.min_lon, tr.min_lat, tr.max_lon, tr.max_lat);
       }
     } catch (err) {
-      notify(`Could not open track: ${(err as Error).message}`);
+      if (seq === selectSeq) {
+        if (!manual) lastAutoRequestedKey = '';
+        notify(`Could not open track: ${(err as Error).message}`);
+      }
     }
   }
 
-  async function handleSelectTrip(id: number) {
+  async function handleSelectTrip(
+    id: number,
+    opts: { fit?: boolean; manual?: boolean } = {},
+  ) {
+    const fit = opts.fit ?? true;
+    const manual = opts.manual ?? true;
+    const seq = ++selectSeq;
     try {
       const detail = await api.getTrip(id);
+      if (seq !== selectSeq) return;
+      selectionIsManual = manual;
+      if (manual) {
+        dismissedTopKey = null;
+        lastAutoRequestedKey = '';
+      }
       activeTripDetail = detail;
       activeTrackDetail = null;
       splitMode = false;
@@ -360,22 +400,68 @@
         lines: featById.get(tr.id) ?? [],
       }));
 
-      // Fit to full trip bounds
-      let minLon = Infinity,
-        minLat = Infinity,
-        maxLon = -Infinity,
-        maxLat = -Infinity;
-      for (const tr of detail.tracks) {
-        if (tr.min_lon < minLon) minLon = tr.min_lon;
-        if (tr.min_lat < minLat) minLat = tr.min_lat;
-        if (tr.max_lon > maxLon) maxLon = tr.max_lon;
-        if (tr.max_lat > maxLat) maxLat = tr.max_lat;
-      }
-      if (Number.isFinite(minLon)) {
-        mapRef?.fitBounds(minLon, minLat, maxLon, maxLat);
+      if (fit) {
+        let minLon = Infinity,
+          minLat = Infinity,
+          maxLon = -Infinity,
+          maxLat = -Infinity;
+        for (const tr of detail.tracks) {
+          if (tr.min_lon < minLon) minLon = tr.min_lon;
+          if (tr.min_lat < minLat) minLat = tr.min_lat;
+          if (tr.max_lon > maxLon) maxLon = tr.max_lon;
+          if (tr.max_lat > maxLat) maxLat = tr.max_lat;
+        }
+        if (Number.isFinite(minLon)) {
+          mapRef?.fitBounds(minLon, minLat, maxLon, maxLat);
+        }
       }
     } catch (err) {
-      notify(`Could not open trip: ${(err as Error).message}`);
+      if (seq === selectSeq) {
+        if (!manual) lastAutoRequestedKey = '';
+        notify(`Could not open trip: ${(err as Error).message}`);
+      }
+    }
+  }
+
+  function handleAutoSelectCandidate(
+    top: { kind: 'trip' | 'track'; id: number } | null,
+    activeVisible: boolean,
+  ) {
+    if (!top) {
+      lastAutoRequestedKey = '';
+      return;
+    }
+    if (activeTab === 'plan' || addingWaypointMode || splitMode) return;
+
+    const topKey = `${top.kind}:${top.id}`;
+    const currentKey = activeTrackDetail
+      ? `track:${activeTrackDetail.track.id}`
+      : activeTripDetail
+        ? `trip:${activeTripDetail.trip.id}`
+        : '';
+
+    // Respect an explicit user click while that item remains visible in the list
+    if (selectionIsManual && currentKey && activeVisible) {
+      return;
+    }
+
+    // If user dismissed the elevation bar for this exact top item, wait until the top item changes
+    if (!currentKey && dismissedTopKey === topKey) {
+      return;
+    }
+    if (dismissedTopKey && dismissedTopKey !== topKey) {
+      dismissedTopKey = null;
+    }
+
+    if (currentKey === topKey || lastAutoRequestedKey === topKey) {
+      return;
+    }
+
+    lastAutoRequestedKey = topKey;
+    if (top.kind === 'track') {
+      void handleSelectTrack(top.id, { fit: false, manual: false });
+    } else {
+      void handleSelectTrip(top.id, { fit: false, manual: false });
     }
   }
 
@@ -383,7 +469,12 @@
     if (!confirm('Delete this GPX track from disk and archive?')) return;
     try {
       await api.deleteTrack(id);
-      if (activeTrackDetail?.track.id === id) activeTrackDetail = null;
+      if (activeTrackDetail?.track.id === id) {
+        activeTrackDetail = null;
+        selectionIsManual = false;
+        dismissedTopKey = null;
+        lastAutoRequestedKey = '';
+      }
       notify('Track deleted');
       await refreshAll();
     } catch (err) {
@@ -420,6 +511,9 @@
       if (activeTripDetail?.trip.id === id) {
         activeTripDetail = null;
         activeTripDaysCoords = [];
+        selectionIsManual = false;
+        dismissedTopKey = null;
+        lastAutoRequestedKey = '';
       }
       notify('Trip deleted');
       await refreshAll();
@@ -1208,6 +1302,8 @@
       addingWaypointMode = false;
       if (t === 'plan') {
         activeTrackDetail = null;
+        lastAutoRequestedKey = '';
+        selectionIsManual = false;
         if (!planTripId) {
           activeTripDetail = null;
           activeTripDaysCoords = [];
@@ -1216,10 +1312,14 @@
     }}
     onFilterChange={(f) => {
       filters = f;
+      selectionIsManual = false;
+      dismissedTopKey = null;
+      lastAutoRequestedKey = '';
       void refreshFilteredTracks();
     }}
     onSelectTrack={handleSelectTrack}
     onSelectTrip={handleSelectTrip}
+    onAutoSelectCandidate={handleAutoSelectCandidate}
     onUpdateTrackMeta={handleUpdateTrackMeta}
     onDeleteTrack={handleDeleteTrack}
     onEditTrackInPlanner={handleEditTrackInPlanner}
@@ -1301,7 +1401,12 @@
         splitMode = false;
         splitIndices = [];
         selectionRange = null;
-        if (activeTrackDetail) activeTrackDetail = null;
+        if (activeTrackDetail) {
+          dismissedTopKey = `track:${activeTrackDetail.track.id}`;
+          lastAutoRequestedKey = '';
+          selectionIsManual = false;
+          activeTrackDetail = null;
+        }
       }}
     />
   {/if}

@@ -70,6 +70,10 @@
     onFilterChange: (f: TrackFilters) => void;
     onSelectTrack: (id: number) => void;
     onSelectTrip: (id: number) => void;
+    onAutoSelectCandidate?: (
+      top: { kind: 'trip' | 'track'; id: number } | null,
+      activeVisible: boolean,
+    ) => void;
     onUpdateTrackMeta: (
       id: number,
       patch: { activity_type?: string; track_role?: TrackRole },
@@ -172,6 +176,7 @@
     onFilterChange,
     onSelectTrack,
     onSelectTrip,
+    onAutoSelectCandidate,
     onUpdateTrackMeta,
     onDeleteTrack,
     onEditTrackInPlanner,
@@ -385,6 +390,36 @@
       m.get(tr.trip_id)!.push(tr);
     }
     return m;
+  });
+
+  const topArchiveItem = $derived.by<{ kind: 'trip' | 'track'; id: number } | null>(() => {
+    for (const [, group] of groupedArchive) {
+      if (group.trips.length > 0) {
+        return { kind: 'trip', id: group.trips[0].id };
+      }
+      if (group.tracks.length > 0) {
+        return { kind: 'track', id: group.tracks[0].id };
+      }
+    }
+    return null;
+  });
+
+  const activeItemVisible = $derived.by(() => {
+    if (activeTrack) {
+      return visibleTracks.some((tr) => tr.id === activeTrack.id);
+    }
+    if (activeTrip) {
+      return groupedArchive.some(([, g]) => g.trips.some((tp) => tp.id === activeTrip.trip.id));
+    }
+    return false;
+  });
+
+  // Always auto-select the top item in the sidebar list once viewport/tracks are ready
+  $effect(() => {
+    const _tab = tab;
+    const _adding = addingWaypointMode;
+    if (inViewOnly && !currentBBox) return;
+    onAutoSelectCandidate?.(topArchiveItem, activeItemVisible);
   });
 
   const filterActivityChoices = $derived.by(() => {
