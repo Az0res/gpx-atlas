@@ -9,6 +9,7 @@
   import {
     computeSegmentStats,
     haversineM,
+    roleColor,
     type DetailPoint,
     type Facets,
     type GeocodeResult,
@@ -30,6 +31,12 @@
     type WaypointCategory,
     type WaypointIconId,
   } from './lib/types';
+  import {
+    composeProjectRoute,
+    toggleVariantSelection,
+    type ComposedProjectRoute,
+  } from './lib/routeComposer';
+  import { buildComposedGPX, downloadTextFile, slugifyFilename } from './lib/gpxExport';
   import { categoryForIcon, resolveWaypointIcon } from './lib/waypointIcons';
 
   let mapRef: MapCanvas | null = $state(null);
@@ -64,6 +71,11 @@
   let activeTripDaysCoords = $state<
     { id: number; name: string; color: string; role?: string; lines: [number, number][][] }[]
   >([]);
+  let projectTrackPoints = $state<Record<number, DetailPoint[]>>({});
+  let activeVariantIds = $state<number[]>([]);
+  let editingTrackId = $state<number | null>(null);
+  let hoveredVariantId = $state<number | null>(null);
+  let projectProfileMode = $state<'composed' | 'track'>('composed');
   let elevationOpen = $state(true);
   let selectionIsManual = $state(false);
   let lastAutoRequestedKey = '';
@@ -183,8 +195,31 @@
 
   const isPlanningActive = $derived(activeTab === 'plan' || plannerNodes.length > 0 && !activeTrackDetail && !activeTripDetail);
 
+  const composedRoute = $derived.by<ComposedProjectRoute | null>(() => {
+    if (!activeTripDetail) return null;
+    return composeProjectRoute(
+      activeTripDetail.tracks,
+      projectTrackPoints,
+      activeTripDetail.waypoints,
+      activeVariantIds,
+    );
+  });
+
+  const showingSingleProjectTrackProfile = $derived(
+    Boolean(
+      composedRoute &&
+        editingTrackId !== null &&
+        projectProfileMode === 'track' &&
+        activeTrackDetail &&
+        activeTrackDetail.track.id === editingTrackId,
+    ),
+  );
+
   const activePoints = $derived.by<DetailPoint[]>(() => {
     if (activeTab === 'plan' && plannerPoints.length >= 2) return plannerPoints;
+    if (composedRoute && !showingSingleProjectTrackProfile && composedRoute.composedPoints.length >= 2) {
+      return composedRoute.composedPoints;
+    }
     if (activeTrackDetail) return activeTrackDetail.points;
     if (plannerPoints.length >= 2) return plannerPoints;
     return [];
@@ -192,6 +227,9 @@
 
   const activeTitle = $derived.by(() => {
     if (activeTab === 'plan' && plannerPoints.length >= 2) return 'Planned Route';
+    if (composedRoute && !showingSingleProjectTrackProfile && activeTripDetail) {
+      return activeTripDetail.trip.name;
+    }
     if (activeTrackDetail) return activeTrackDetail.track.name;
     if (plannerPoints.length >= 2) return 'Planned Route';
     return '';
@@ -202,6 +240,58 @@
     if (activeTripDetail) return activeTripDetail.waypoints;
     if (activeTrackDetail) return activeTrackDetail.waypoints;
     return plannerWaypoints;
+  });
+
+  const elevationWaypoints = $derived.by<Waypoint[]>(() => {
+    if (activeTab === 'plan') return plannerWaypoints;
+    if (composedRoute && !showingSingleProjectTrackProfile) {
+      return composedRoute.onRouteWaypoints;
+    }
+    if (activeTrackDetail) return activeTrackDetail.waypoints;
+    return activeWaypoints;
+  });
+
+  const elevationComposedSpans = $derived.by(() => {
+    if (activeTab === 'plan' || showingSingleProjectTrackProfile || !composedRoute) return [];
+    return composedRoute.activeSpans.map((sp) => ({
+      startIdx: sp.startIdx,
+      endIdx: sp.endIdx,
+      color: sp.color,
+      role: sp.role,
+      name: sp.name,
+    }));
+  });
+
+  const elevationDeltaBadge = $derived.by(() => {
+    if (activeTab === 'plan' || showingSingleProjectTrackProfile || !composedRoute?.hasActiveVariants) {
+      return null;
+    }
+    return {
+      distM: composedRoute.deltaDistM,
+      ascentM: composedRoute.deltaAscentM,
+    };
+  });
+
+  const elevationProfileToggle = $derived.by(() => {
+    if (
+      activeTab === 'plan' ||
+      !composedRoute ||
+      editingTrackId === null ||
+      !activeTrackDetail ||
+      activeTrackDetail.track.id !== editingTrackId
+    ) {
+      return null;
+    }
+    return {
+      mode: projectProfileMode,
+      trackName: activeTrackDetail.track.name,
+      onChange: (m: 'composed' | 'track') => {
+        projectProfileMode = m;
+        selectionRange = null;
+        hoverIndex = null;
+        splitIndices = [];
+      },
+    };
   });
 
   const activeElevationStats = $derived(
@@ -333,10 +423,47 @@
     return projectTracks.map((tr) => ({
       id: tr.id,
       name: tr.name,
-      color: tr.color || '#38bdf8',
+      color: roleColor(tr.track_role, tr.color),
       role: tr.track_role,
       lines: featById.get(tr.id) ?? [],
     }));
+  }
+
+  async function hydrateProjectPoints(
+    proj: TripDetail,
+    seq: number,
+    preloaded?: TrackDetail | null,
+  ): Promise<Map<number, TrackDetail>> {
+    const map = new Map<number, TrackDetail>();
+    if (preloaded) {
+      map.set(preloaded.track.id, preloaded);
+    }
+    const toFetch = proj.tracks.filter((tr) => !map.has(tr.id));
+    const fetched = await Promise.all(
+      toFetch.map((tr) => api.getTrack(tr.id).catch(() => null)),
+    );
+    if (seq !== selectSeq) return map;
+    for (const d of fetched) {
+      if (d) map.set(d.track.id, d);
+    }
+    const ptsRec: Record<number, DetailPoint[]> = {};
+    const updatedTracks = proj.tracks.map((tr) => {
+      const det = map.get(tr.id);
+      if (det) {
+        ptsRec[tr.id] = det.points;
+        return det.track;
+      }
+      return tr;
+    });
+    projectTrackPoints = ptsRec;
+    if (activeTripDetail?.trip.id === proj.trip.id) {
+      activeTripDetail = {
+        ...activeTripDetail,
+        tracks: updatedTracks,
+      };
+      activeTripDaysCoords = buildProjectTrackCoords(updatedTracks);
+    }
+    return map;
   }
 
   function pickDefaultProjectTrack(projectTracks: Track[]): Track | null {
@@ -363,10 +490,11 @@
 
   async function handleSelectTrack(
     id: number,
-    opts: { fit?: boolean; manual?: boolean } = {},
+    opts: { fit?: boolean; manual?: boolean; openEditor?: boolean } = {},
   ) {
     const fit = opts.fit ?? true;
     const manual = opts.manual ?? true;
+    const openEditor = opts.openEditor ?? manual;
     const seq = ++selectSeq;
     try {
       const detail = await api.getTrack(id);
@@ -391,17 +519,23 @@
       // If this track belongs to a Project, keep (or load) the entire Project active alongside the focused track!
       const parentTripId = detail.track.trip_id ?? null;
       if (parentTripId) {
-        if (activeTripDetail?.trip.id !== parentTripId) {
+        const switchingProject = activeTripDetail?.trip.id !== parentTripId;
+        if (switchingProject) {
+          activeVariantIds = [];
+          hoveredVariantId = null;
+          projectProfileMode = 'composed';
           try {
             const proj = await api.getTrip(parentTripId);
             if (seq !== selectSeq) return;
             activeTripDetail = proj;
             activeTripDaysCoords = buildProjectTrackCoords(proj.tracks);
+            await hydrateProjectPoints(proj, seq, detail);
+            if (seq !== selectSeq) return;
           } catch {
             // Keep focused track even if project fetch fails
           }
-        } else {
-          // Ensure project track metadata stays synced with freshly loaded track
+        } else if (activeTripDetail) {
+          projectTrackPoints = { ...projectTrackPoints, [detail.track.id]: detail.points };
           activeTripDetail = {
             ...activeTripDetail,
             tracks: activeTripDetail.tracks.map((t) =>
@@ -410,9 +544,15 @@
           };
           activeTripDaysCoords = buildProjectTrackCoords(activeTripDetail.tracks);
         }
+        editingTrackId = openEditor ? detail.track.id : null;
       } else {
         activeTripDetail = null;
         activeTripDaysCoords = [];
+        projectTrackPoints = {};
+        activeVariantIds = [];
+        editingTrackId = null;
+        hoveredVariantId = null;
+        projectProfileMode = 'composed';
       }
 
       splitMode = false;
@@ -433,11 +573,17 @@
 
   async function handleSelectTrip(
     id: number,
-    opts: { fit?: boolean; manual?: boolean; focusTrackId?: number | null } = {},
+    opts: {
+      fit?: boolean;
+      manual?: boolean;
+      focusTrackId?: number | null;
+      openEditor?: boolean;
+    } = {},
   ) {
     const fit = opts.fit ?? true;
     const manual = opts.manual ?? true;
     const seq = ++selectSeq;
+    const switchingProject = activeTripDetail?.trip.id !== id;
     try {
       const detail = await api.getTrip(id);
       if (seq !== selectSeq) return;
@@ -445,6 +591,24 @@
       if (manual) {
         lastAutoRequestedKey = '';
       }
+      if (switchingProject) {
+        activeVariantIds = [];
+        editingTrackId = opts.openEditor && opts.focusTrackId ? opts.focusTrackId : null;
+        hoveredVariantId = null;
+        projectProfileMode = 'composed';
+      } else {
+        // Keep still-valid active variant toggles when refreshing the same project
+        const validIds = new Set(
+          detail.tracks.filter((t) => t.track_role && t.track_role !== 'main').map((t) => t.id),
+        );
+        activeVariantIds = activeVariantIds.filter((vid) => validIds.has(vid));
+        if (opts.openEditor && opts.focusTrackId) {
+          editingTrackId = opts.focusTrackId;
+        } else if (editingTrackId && !detail.tracks.some((t) => t.id === editingTrackId)) {
+          editingTrackId = null;
+        }
+      }
+
       activeTripDetail = detail;
       activeTripDaysCoords = buildProjectTrackCoords(detail.tracks);
       splitMode = false;
@@ -457,19 +621,16 @@
         fitTracksBounds(detail.tracks);
       }
 
-      // Auto-focus requested track or first main track in the project (keeping all project tracks selected!)
+      // Hydrate all project track geometries in parallel for live Route Composer splicing, deltas, and elevation
+      const detailsMap = await hydrateProjectPoints(detail, seq);
+      if (seq !== selectSeq) return;
+
       const focusTarget =
         (opts.focusTrackId
           ? detail.tracks.find((tr) => tr.id === opts.focusTrackId)
           : null) ?? pickDefaultProjectTrack(detail.tracks);
       if (focusTarget) {
-        try {
-          const trackDetail = await api.getTrack(focusTarget.id);
-          if (seq !== selectSeq) return;
-          activeTrackDetail = trackDetail;
-        } catch {
-          if (seq === selectSeq) activeTrackDetail = null;
-        }
+        activeTrackDetail = detailsMap.get(focusTarget.id) ?? null;
       } else {
         activeTrackDetail = null;
       }
@@ -479,6 +640,67 @@
         notify(`Could not open project: ${(err as Error).message}`);
       }
     }
+  }
+
+  function handleToggleVariant(trackId: number) {
+    if (!composedRoute) return;
+    const res = toggleVariantSelection(activeVariantIds, trackId, composedRoute.variants);
+    activeVariantIds = res.nextIds;
+    projectProfileMode = 'composed';
+    selectionRange = null;
+    hoverIndex = null;
+    splitIndices = [];
+    if (res.replacedNames.length > 0) {
+      const target = composedRoute.variants.find((v) => v.track.id === trackId);
+      notify(
+        `Switched to ${target?.track.name ?? 'variant'} (replaced ${res.replacedNames.join(', ')})`,
+      );
+    }
+  }
+
+  function handleResetVariants() {
+    activeVariantIds = [];
+    projectProfileMode = 'composed';
+    selectionRange = null;
+    hoverIndex = null;
+    splitIndices = [];
+  }
+
+  async function handleEditProjectTrack(trackId: number | null) {
+    if (trackId === null) {
+      editingTrackId = null;
+      projectProfileMode = 'composed';
+      return;
+    }
+    editingTrackId = trackId;
+    if (activeTrackDetail?.track.id !== trackId) {
+      await handleSelectTrack(trackId, { fit: false, manual: true, openEditor: true });
+    }
+  }
+
+  function handleDownloadComposed() {
+    if (!composedRoute || !activeTripDetail || composedRoute.composedPoints.length < 2) return;
+    const baseName = activeTripDetail.trip.name || 'route';
+    const suffix = composedRoute.hasActiveVariants ? '-active' : '';
+    const gpx = buildComposedGPX({
+      name: composedRoute.hasActiveVariants ? `${baseName} (Active Route)` : baseName,
+      activityType: activeTripDetail.trip.activity_type || 'hiking',
+      points: composedRoute.composedPoints,
+      waypoints: composedRoute.onRouteWaypoints,
+    });
+    const filename = `${slugifyFilename(baseName)}${suffix}.gpx`;
+    downloadTextFile(filename, gpx);
+    notify(
+      `Downloaded ${filename} (${(composedRoute.composedStats.distanceM / 1000).toFixed(1)} km, ${composedRoute.onRouteWaypoints.length} wpts)`,
+    );
+  }
+
+  function handleSplitComposed() {
+    if (!composedRoute || composedRoute.composedPoints.length < 2) return;
+    projectProfileMode = 'composed';
+    elevationOpen = true;
+    splitMode = true;
+    splitIndices = [];
   }
 
   function handleAutoSelectCandidate(
@@ -532,6 +754,11 @@
       } else if (!activeTrackDetail) {
         activeTripDetail = null;
         activeTripDaysCoords = [];
+        projectTrackPoints = {};
+        activeVariantIds = [];
+        editingTrackId = null;
+        hoveredVariantId = null;
+        projectProfileMode = 'composed';
         selectionIsManual = false;
         lastAutoRequestedKey = '';
       }
@@ -569,6 +796,11 @@
       if (activeTripDetail?.trip.id === id) {
         activeTripDetail = null;
         activeTripDaysCoords = [];
+        projectTrackPoints = {};
+        activeVariantIds = [];
+        editingTrackId = null;
+        hoveredVariantId = null;
+        projectProfileMode = 'composed';
         activeTrackDetail = null;
         selectionIsManual = false;
         lastAutoRequestedKey = '';
@@ -871,6 +1103,7 @@
           fit: false,
           manual: true,
           focusTrackId: id,
+          openEditor: editingTrackId === id,
         });
       } else if (activeTrackDetail?.track.id === id) {
         await handleSelectTrack(id, { fit: false, manual: true });
@@ -999,17 +1232,30 @@
     savingSplit = true;
     try {
       const isFromPlanned = activeTab === 'plan' && plannerPoints.length >= 2;
+      const isFromComposed =
+        !isFromPlanned &&
+        Boolean(composedRoute && !showingSingleProjectTrackProfile && composedRoute.composedPoints.length >= 2);
+      const customPoints = isFromPlanned
+        ? plannerPoints
+        : isFromComposed
+          ? composedRoute!.composedPoints
+          : null;
+      const customWaypoints = isFromPlanned
+        ? plannerWaypoints
+        : isFromComposed
+          ? composedRoute!.onRouteWaypoints
+          : undefined;
       const res = await api.splitTrip({
-        track_id: !isFromPlanned ? activeTrackDetail?.track.id : undefined,
-        points: isFromPlanned
-          ? plannerPoints.map((p) => ({
+        track_id: !customPoints ? activeTrackDetail?.track.id : undefined,
+        points: customPoints
+          ? customPoints.map((p) => ({
               lat: p.lat,
               lon: p.lon,
               ele: p.ele,
               has_ele: p.has_ele,
             }))
           : undefined,
-        waypoints: isFromPlanned ? plannerWaypoints : undefined,
+        waypoints: customWaypoints,
         split_indices: splitIndices,
         trip_name: payload.tripName,
         trip_date: payload.tripDate,
@@ -1324,7 +1570,10 @@
     {activePoints}
     {activeWaypoints}
     activeTripDays={activeTripDaysCoords}
+    {composedRoute}
     activeTrackId={activeTrackDetail?.track.id ?? null}
+    {editingTrackId}
+    {hoveredVariantId}
     pois={discoveredPOIs}
     {interactionMode}
     {plannerNodes}
@@ -1340,7 +1589,9 @@
     {newWptName}
     {newWptDesc}
     onSelectTrack={handleSelectTrack}
-    onFocusProjectTrack={(id) => handleSelectTrack(id, { fit: false, manual: true })}
+    onFocusProjectTrack={(id) => handleEditProjectTrack(id)}
+    onToggleVariant={handleToggleVariant}
+    onHoverVariant={(id) => (hoveredVariantId = id)}
     onMapClickPlan={handleMapClickPlan}
     onMovePlannerNode={handleMovePlannerNode}
     onRemovePlannerNode={handleRemovePlannerNode}
@@ -1365,6 +1616,9 @@
     {shareDir}
     activeTrack={activeTrackDetail?.track ?? null}
     activeTrip={activeTripDetail}
+    {composedRoute}
+    {editingTrackId}
+    {hoveredVariantId}
     {activeWaypoints}
     {discoveredPOIs}
     {poiNotice}
@@ -1409,7 +1663,13 @@
       void refreshFilteredTracks();
     }}
     onSelectTrack={handleSelectTrack}
-    onFocusProjectTrack={(id) => handleSelectTrack(id, { fit: false, manual: true })}
+    onFocusProjectTrack={(id) => handleEditProjectTrack(id)}
+    onEditProjectTrack={handleEditProjectTrack}
+    onToggleVariant={handleToggleVariant}
+    onResetVariants={handleResetVariants}
+    onHoverVariant={(id) => (hoveredVariantId = id)}
+    onDownloadComposed={handleDownloadComposed}
+    onSplitComposed={handleSplitComposed}
     onSelectTrip={handleSelectTrip}
     onAutoSelectCandidate={handleAutoSelectCandidate}
     onUpdateTrackMeta={handleUpdateTrackMeta}
@@ -1473,13 +1733,16 @@
     <ElevationBar
       title={activeTitle}
       points={activePoints}
-      waypoints={activeWaypoints}
+      waypoints={elevationWaypoints}
+      composedSpans={elevationComposedSpans}
+      deltaBadge={elevationDeltaBadge}
+      profileModeToggle={elevationProfileToggle}
       {splitMode}
       {splitIndices}
       {hoverIndex}
       {selectionRange}
-      defaultCountry={activeTrackDetail?.track.country ?? ''}
-      defaultActivity={activeTrackDetail?.track.activity_type ?? routingProfile}
+      defaultCountry={activeTripDetail?.trip.country ?? activeTrackDetail?.track.country ?? ''}
+      defaultActivity={activeTripDetail?.trip.activity_type ?? activeTrackDetail?.track.activity_type ?? routingProfile}
       {shareDir}
       {savingSplit}
       onHoverIndex={(i) => (hoverIndex = i)}

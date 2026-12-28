@@ -8,7 +8,11 @@
     DAY_PALETTE,
     formatDist,
     formatEle,
+    formatSignedDist,
+    formatSignedEle,
     haversineM,
+    roleColor,
+    TRACK_ROLES,
     type BaseMapId,
     type DetailPoint,
     type GeocodeResult,
@@ -20,6 +24,10 @@
     type WaypointCategory,
     type WaypointIconId,
   } from '../types';
+  import {
+    getVariantHoverPreview,
+    type ComposedProjectRoute,
+  } from '../routeComposer';
   import { renderWaypointIconSvg, resolveWaypointIcon } from '../waypointIcons';
 
   interface Props {
@@ -34,7 +42,10 @@
       role?: string;
       lines: [number, number][][];
     }[];
+    composedRoute?: ComposedProjectRoute | null;
     activeTrackId?: number | null;
+    editingTrackId?: number | null;
+    hoveredVariantId?: number | null;
     pois: POI[];
     interactionMode: 'browse' | 'plan' | 'waypoint' | 'split';
     plannerNodes: RouteNode[];
@@ -51,6 +62,8 @@
     newWptDesc?: string;
     onSelectTrack: (trackId: number) => void;
     onFocusProjectTrack?: (trackId: number) => void;
+    onToggleVariant?: (trackId: number) => void;
+    onHoverVariant?: (trackId: number | null) => void;
     onMapClickPlan: (lat: number, lon: number) => void;
     onMovePlannerNode: (index: number, lat: number, lon: number) => void;
     onRemovePlannerNode?: (index: number) => void;
@@ -90,7 +103,10 @@
     activePoints,
     activeWaypoints,
     activeTripDays = [],
+    composedRoute = null,
     activeTrackId = null,
+    editingTrackId = null,
+    hoveredVariantId = null,
     pois,
     interactionMode,
     plannerNodes,
@@ -107,6 +123,8 @@
     newWptDesc = '',
     onSelectTrack,
     onFocusProjectTrack,
+    onToggleVariant,
+    onHoverVariant,
     onMapClickPlan,
     onMovePlannerNode,
     onRemovePlannerNode,
@@ -131,6 +149,7 @@
   let wptMarkers: maplibregl.Marker[] = [];
   let poiMarkers: maplibregl.Marker[] = [];
   let splitMarkers: maplibregl.Marker[] = [];
+  let variantPillMarkers: { id: number; marker: maplibregl.Marker; el: HTMLElement }[] = [];
   let hoverMarker: maplibregl.Marker | null = null;
   let searchMarker: maplibregl.Marker | null = null;
 
@@ -246,11 +265,19 @@
           type: 'geojson',
           data: { type: 'FeatureCollection', features: [] },
         },
+        'composed-bypassed': {
+          type: 'geojson',
+          data: { type: 'FeatureCollection', features: [] },
+        },
         'project-tracks': {
           type: 'geojson',
           data: { type: 'FeatureCollection', features: [] },
         },
         'active-segments': {
+          type: 'geojson',
+          data: { type: 'FeatureCollection', features: [] },
+        },
+        'composed-hover': {
           type: 'geojson',
           data: { type: 'FeatureCollection', features: [] },
         },
@@ -331,16 +358,28 @@
               'match',
               ['get', 'track_role'],
               'shortcut',
-              '#f59e0b',
+              '#22c55e',
               'alternative',
-              '#ec4899',
+              '#f97316',
               'bailout',
-              '#14b8a6',
-              '#f59e0b',
+              '#ef4444',
+              '#22c55e',
             ],
-            'line-width': ['interpolate', ['linear'], ['zoom'], 5, 1.6, 13, 3.2],
-            'line-dasharray': [1.4, 1.8],
+            'line-width': ['interpolate', ['linear'], ['zoom'], 5, 1.8, 13, 3.4],
+            'line-dasharray': [1.6, 1.6],
             'line-opacity': 0.95,
+          },
+        },
+        {
+          id: 'composed-bypassed-line',
+          type: 'line',
+          source: 'composed-bypassed',
+          layout: { 'line-join': 'round', 'line-cap': 'round' },
+          paint: {
+            'line-color': '#475569',
+            'line-width': 3.5,
+            'line-dasharray': [2, 2.2],
+            'line-opacity': 0.48,
           },
         },
         {
@@ -350,8 +389,8 @@
           layout: { 'line-join': 'round', 'line-cap': 'round' },
           paint: {
             'line-color': '#0f172a',
-            'line-width': 6.5,
-            'line-opacity': 0.72,
+            'line-width': 5.8,
+            'line-opacity': 0.58,
           },
         },
         {
@@ -361,7 +400,7 @@
           filter: ['!=', ['get', 'mode'], 'direct'],
           layout: { 'line-join': 'round', 'line-cap': 'round' },
           paint: {
-            'line-color': ['coalesce', ['get', 'color'], '#38bdf8'],
+            'line-color': ['coalesce', ['get', 'color'], '#2563eb'],
             'line-width': 4,
             'line-opacity': 0.88,
           },
@@ -373,10 +412,10 @@
           filter: ['==', ['get', 'mode'], 'direct'],
           layout: { 'line-join': 'round', 'line-cap': 'round' },
           paint: {
-            'line-color': ['coalesce', ['get', 'color'], '#f59e0b'],
-            'line-width': 3.8,
-            'line-dasharray': [2, 1.8],
-            'line-opacity': 0.94,
+            'line-color': ['coalesce', ['get', 'color'], '#22c55e'],
+            'line-width': 3.4,
+            'line-dasharray': [1.8, 1.8],
+            'line-opacity': 0.9,
           },
         },
         {
@@ -397,8 +436,8 @@
           filter: ['!=', ['get', 'mode'], 'direct'],
           layout: { 'line-join': 'round', 'line-cap': 'round' },
           paint: {
-            'line-color': ['coalesce', ['get', 'color'], '#38bdf8'],
-            'line-width': 4.5,
+            'line-color': ['coalesce', ['get', 'color'], '#2563eb'],
+            'line-width': 4.8,
           },
         },
         {
@@ -411,6 +450,43 @@
             'line-color': ['coalesce', ['get', 'color'], '#f59e0b'],
             'line-width': 4,
             'line-dasharray': [2, 2],
+          },
+        },
+        {
+          id: 'composed-hover-replace',
+          type: 'line',
+          source: 'composed-hover',
+          filter: ['==', ['get', 'kind'], 'replace'],
+          layout: { 'line-join': 'round', 'line-cap': 'round' },
+          paint: {
+            'line-color': '#fbbf24',
+            'line-width': 7.5,
+            'line-dasharray': [1.4, 1.6],
+            'line-opacity': 0.82,
+          },
+        },
+        {
+          id: 'composed-hover-variant-casing',
+          type: 'line',
+          source: 'composed-hover',
+          filter: ['==', ['get', 'kind'], 'variant'],
+          layout: { 'line-join': 'round', 'line-cap': 'round' },
+          paint: {
+            'line-color': '#ffffff',
+            'line-width': 10,
+            'line-opacity': 0.94,
+          },
+        },
+        {
+          id: 'composed-hover-variant',
+          type: 'line',
+          source: 'composed-hover',
+          filter: ['==', ['get', 'kind'], 'variant'],
+          layout: { 'line-join': 'round', 'line-cap': 'round' },
+          paint: {
+            'line-color': ['coalesce', ['get', 'color'], '#22c55e'],
+            'line-width': 5.8,
+            'line-opacity': 1,
           },
         },
         {
@@ -574,7 +650,26 @@
         return;
       }
 
-      // Browse mode: first check if user clicked a sibling track inside the currently open Project -> focus it directly!
+      // Browse mode: in composed Project view, clicking an active or inactive variant line toggles it directly
+      if (composedRoute && onToggleVariant) {
+        const varFeats = map.queryRenderedFeatures(e.point, {
+          layers: ['project-tracks-dashed', 'active-segments-solid'],
+        });
+        const clickedVar = varFeats.find((f) => {
+          const p = f.properties as Record<string, unknown> | undefined;
+          const id = Number(p?.id);
+          const role = String(p?.role || 'main');
+          return Number.isFinite(id) && id > 0 && role !== 'main';
+        });
+        if (clickedVar) {
+          const vid = Number((clickedVar.properties as Record<string, unknown>).id);
+          closeActivePopup();
+          onToggleVariant(vid);
+          return;
+        }
+      }
+
+      // Check if user clicked a sibling track inside the currently open Project -> focus it directly
       const projFeats = map.queryRenderedFeatures(e.point, {
         layers: ['project-tracks-solid', 'project-tracks-dashed'],
       });
@@ -621,9 +716,10 @@
 
     const id = Number(props.id);
     const role = String(props.track_role || 'main');
+    const rCol = roleColor(role);
     const roleBadge =
       role !== 'main'
-        ? ` <span class="chip" style="border-color:#f59e0b;color:#fde047">${escapeHtml(role)}</span>`
+        ? ` <span class="chip" style="border-color:${rCol};color:${rCol}">${escapeHtml(role)}</span>`
         : '';
     const wrap = document.createElement('div');
     wrap.innerHTML = `
@@ -717,11 +813,20 @@
     }
   });
 
-  // Sync All GPX GeoJSON
+  // Sync All GPX GeoJSON (exclude tracks belonging to the active composed project so bypassed main segments dim cleanly)
   $effect(() => {
     if (!map || !mapReady) return;
     const src = map.getSource('all-gpx') as maplibregl.GeoJSONSource | undefined;
-    src?.setData(allTracksGeoJSON);
+    if (!src) return;
+    if (composedRoute && interactionMode !== 'plan' && activeTripDays.length > 0) {
+      const hiddenIds = new Set(activeTripDays.map((d) => d.id));
+      src.setData({
+        type: 'FeatureCollection',
+        features: allTracksGeoJSON.features.filter((f) => !hiddenIds.has(Number(f.id))),
+      });
+    } else {
+      src.setData(allTracksGeoJSON);
+    }
   });
 
   // Split a slice of DetailPoint[] into disjoint coordinate arrays at seg_idx boundaries
@@ -739,9 +844,40 @@
     return groups.filter((g) => g.coords.length >= 2);
   }
 
-  // Sync all tracks belonging to the currently open Project (stays visible while focusing/editing one track or drawing variants)
+  // Sync bypassed main spans + inactive project variants (or fallback project tracks when planning)
   $effect(() => {
     if (!map || !mapReady) return;
+    const bypassedSrc = map.getSource('composed-bypassed') as maplibregl.GeoJSONSource | undefined;
+    const projSrc = map.getSource('project-tracks') as maplibregl.GeoJSONSource | undefined;
+
+    if (composedRoute && interactionMode !== 'plan') {
+      const bypassedFeats: GeoJSON.Feature[] = composedRoute.bypassedSpans
+        .filter((b) => b.coords.length >= 2)
+        .map((b) => ({
+          type: 'Feature',
+          properties: { variantTrackId: b.variantTrackId },
+          geometry: { type: 'LineString', coordinates: b.coords },
+        }));
+      bypassedSrc?.setData({ type: 'FeatureCollection', features: bypassedFeats });
+
+      const inactiveFeats: GeoJSON.Feature[] = composedRoute.inactiveVariants
+        .filter((iv) => iv.coords.length >= 2)
+        .map((iv) => ({
+          type: 'Feature',
+          properties: {
+            id: iv.analysis.track.id,
+            name: iv.analysis.track.name,
+            role: iv.analysis.role,
+            mode: 'direct',
+            color: iv.analysis.color,
+          },
+          geometry: { type: 'LineString', coordinates: iv.coords },
+        }));
+      projSrc?.setData({ type: 'FeatureCollection', features: inactiveFeats });
+      return;
+    }
+
+    bypassedSrc?.setData({ type: 'FeatureCollection', features: [] });
     const features: GeoJSON.Feature[] = [];
     for (const day of activeTripDays) {
       for (const coords of day.lines) {
@@ -751,8 +887,9 @@
           properties: {
             id: day.id,
             name: day.name,
+            role: day.role || 'main',
             mode: day.role && day.role !== 'main' ? 'direct' : 'follow',
-            color: day.color,
+            color: roleColor(day.role, day.color),
           },
           geometry: {
             type: 'LineString',
@@ -761,11 +898,51 @@
         });
       }
     }
-    const src = map.getSource('project-tracks') as maplibregl.GeoJSONSource | undefined;
-    src?.setData({ type: 'FeatureCollection', features });
+    projSrc?.setData({ type: 'FeatureCollection', features });
   });
 
-  // Sync focused route / planner / split preview segments (rendered on top of project tracks)
+  // Sync hover preview (variant highlight + main segment that would be replaced)
+  $effect(() => {
+    if (!map || !mapReady) return;
+    const src = map.getSource('composed-hover') as maplibregl.GeoJSONSource | undefined;
+    if (!src) return;
+    const features: GeoJSON.Feature[] = [];
+
+    if (composedRoute && interactionMode !== 'plan') {
+      const preview = getVariantHoverPreview(composedRoute, hoveredVariantId);
+      if (preview) {
+        if (preview.replacedMainCoords.length >= 2) {
+          features.push({
+            type: 'Feature',
+            properties: { kind: 'replace' },
+            geometry: { type: 'LineString', coordinates: preview.replacedMainCoords },
+          });
+        }
+        if (preview.variantCoords.length >= 2) {
+          features.push({
+            type: 'Feature',
+            properties: { kind: 'variant', color: preview.color },
+            geometry: { type: 'LineString', coordinates: preview.variantCoords },
+          });
+        }
+      } else if (editingTrackId) {
+        const ed = activeTripDays.find((d) => d.id === editingTrackId);
+        if (ed) {
+          for (const coords of ed.lines) {
+            if (coords.length < 2) continue;
+            features.push({
+              type: 'Feature',
+              properties: { kind: 'variant', color: roleColor(ed.role, ed.color) },
+              geometry: { type: 'LineString', coordinates: coords },
+            });
+          }
+        }
+      }
+    }
+    src.setData({ type: 'FeatureCollection', features });
+  });
+
+  // Sync focused route / composed active route / planner / split preview segments
   $effect(() => {
     if (!map || !mapReady) return;
     const features: GeoJSON.Feature[] = [];
@@ -786,51 +963,120 @@
           },
         });
       }
+    } else if (splitIndices.length > 0 && activePoints.length >= 2) {
+      const sorted = [...splitIndices]
+        .filter((i) => i > 0 && i < activePoints.length - 1)
+        .sort((a, b) => a - b);
+      let start = 0;
+      let dayIdx = 0;
+      for (const end of [...sorted, activePoints.length - 1]) {
+        const slice = activePoints.slice(start, end + 1);
+        const color = DAY_PALETTE[dayIdx % DAY_PALETTE.length];
+        for (const g of groupBySegment(slice)) {
+          features.push({
+            type: 'Feature',
+            properties: { mode: 'follow', color, role: 'main' },
+            geometry: { type: 'LineString', coordinates: g.coords },
+          });
+        }
+        start = end;
+        dayIdx++;
+      }
+    } else if (composedRoute && composedRoute.activeSpans.length > 0) {
+      // Render composed active route with role-colored spans (blue main, green shortcut, orange alternative, red bailout)
+      for (const sp of composedRoute.activeSpans) {
+        if (sp.coords.length < 2) continue;
+        features.push({
+          type: 'Feature',
+          properties: {
+            id: sp.trackId,
+            name: sp.name,
+            role: sp.role,
+            mode: 'follow',
+            color: sp.color,
+          },
+          geometry: { type: 'LineString', coordinates: sp.coords },
+        });
+      }
     } else if (activePoints.length >= 2) {
       const focusedMeta = activeTrackId
         ? activeTripDays.find((d) => d.id === activeTrackId)
         : undefined;
       const focusedMode =
         focusedMeta?.role && focusedMeta.role !== 'main' ? 'direct' : 'follow';
-      const focusedColor = focusedMeta?.color || '#38bdf8';
-
-      if (splitIndices.length > 0) {
-        const sorted = [...splitIndices]
-          .filter((i) => i > 0 && i < activePoints.length - 1)
-          .sort((a, b) => a - b);
-        let start = 0;
-        let dayIdx = 0;
-        for (const end of [...sorted, activePoints.length - 1]) {
-          const slice = activePoints.slice(start, end + 1);
-          const color = DAY_PALETTE[dayIdx % DAY_PALETTE.length];
-          for (const g of groupBySegment(slice)) {
-            features.push({
-              type: 'Feature',
-              properties: { mode: 'follow', color },
-              geometry: { type: 'LineString', coordinates: g.coords },
-            });
-          }
-          start = end;
-          dayIdx++;
-        }
-      } else {
-        const groups = groupBySegment(activePoints);
-        const multiSeg = groups.length > 1;
-        groups.forEach((g, idx) => {
-          features.push({
-            type: 'Feature',
-            properties: {
-              mode: focusedMode,
-              color: multiSeg ? DAY_PALETTE[idx % DAY_PALETTE.length] : focusedColor,
-            },
-            geometry: { type: 'LineString', coordinates: g.coords },
-          });
+      const focusedColor = roleColor(focusedMeta?.role, focusedMeta?.color || '#2563eb');
+      const groups = groupBySegment(activePoints);
+      const multiSeg = groups.length > 1;
+      groups.forEach((g, idx) => {
+        features.push({
+          type: 'Feature',
+          properties: {
+            mode: focusedMode,
+            role: focusedMeta?.role || 'main',
+            color: multiSeg ? DAY_PALETTE[idx % DAY_PALETTE.length] : focusedColor,
+          },
+          geometry: { type: 'LineString', coordinates: g.coords },
         });
-      }
+      });
     }
 
     const src = map.getSource('active-segments') as maplibregl.GeoJSONSource | undefined;
     src?.setData({ type: 'FeatureCollection', features });
+  });
+
+  // Sync clickable on-map variant toggle pills
+  $effect(() => {
+    if (!map || !mapReady) return;
+    for (const item of variantPillMarkers) item.marker.remove();
+    variantPillMarkers = [];
+
+    if (!composedRoute || interactionMode !== 'browse') return;
+
+    const activeIds = new Set(composedRoute.activeVariantIds);
+    for (const v of composedRoute.variants) {
+      if (!v.midpoint) continue;
+      const isActive = activeIds.has(v.track.id);
+      const roleShort = TRACK_ROLES.find((r) => r.id === v.role)?.short ?? v.role;
+      const el = document.createElement('button');
+      el.type = 'button';
+      el.className = 'variant-pill';
+      if (isActive) el.classList.add('active');
+      if (v.mode === 'detached') el.classList.add('detached');
+      el.style.setProperty('--pill-color', v.color);
+
+      const metricText =
+        v.mode === 'detached' ? formatDist(v.variantDistM) : formatSignedDist(v.deltaDistM);
+      const glyph = v.mode === 'detached' ? '•' : isActive ? '✓' : '+';
+      el.innerHTML = `<span class="vp-glyph">${glyph}</span><span class="vp-role">${escapeHtml(roleShort)}</span><span class="vp-delta">${escapeHtml(metricText)}</span>`;
+      el.title =
+        v.mode === 'detached'
+          ? `${v.track.name} (${formatDist(v.variantDistM)}) — detached from main · click to edit`
+          : `${v.track.name} (${formatDist(v.variantDistM)}) · Net ${formatSignedDist(v.deltaDistM)}, ${formatSignedEle(v.deltaAscentM)} — click to ${isActive ? 'remove' : 'take'}`;
+
+      el.onclick = (ev) => {
+        ev.stopPropagation();
+        if (v.mode !== 'detached' && onToggleVariant) {
+          onToggleVariant(v.track.id);
+        } else {
+          onFocusProjectTrack?.(v.track.id);
+        }
+      };
+      el.onmouseenter = () => onHoverVariant?.(v.track.id);
+      el.onmouseleave = () => onHoverVariant?.(null);
+
+      const marker = new maplibregl.Marker({ element: el })
+        .setLngLat(v.midpoint)
+        .addTo(map!);
+      variantPillMarkers.push({ id: v.track.id, marker, el });
+    }
+  });
+
+  // Update hovered pill class without rebuilding markers
+  $effect(() => {
+    const hid = hoveredVariantId;
+    for (const item of variantPillMarkers) {
+      item.el.classList.toggle('hovered', item.id === hid);
+    }
   });
 
   // Sync elevation selection range highlight
@@ -1059,8 +1305,10 @@
     for (const m of wptMarkers) m.remove();
     wptMarkers = [];
 
+    const bypassedIds = composedRoute?.bypassedWaypointIds ?? null;
     for (const w of activeWaypoints) {
       const meta = resolveWaypointIcon(w.icon, w.category);
+      const isBypassed = Boolean(w.id && bypassedIds?.has(w.id));
       const markerDom = buildLabeledMarkerEl({
         kind: 'wpt',
         icon: meta.id,
@@ -1068,6 +1316,10 @@
         name: w.name || '',
         showLabelAlways: true,
       });
+      if (isBypassed) {
+        markerDom.wrap.classList.add('bypassed');
+        markerDom.wrap.title = `${markerDom.wrap.title} · bypassed by active route`;
+      }
 
       const mk = new maplibregl.Marker({ element: markerDom.wrap })
         .setLngLat([w.lon, w.lat])
@@ -1278,7 +1530,15 @@
     closeActivePopup();
     hoverMarker?.remove();
     searchMarker?.remove();
-    for (const m of [...nodeMarkers, ...wptMarkers, ...poiMarkers, ...splitMarkers]) m.remove();
+    for (const m of [
+      ...nodeMarkers,
+      ...wptMarkers,
+      ...poiMarkers,
+      ...splitMarkers,
+      ...variantPillMarkers.map((x) => x.marker),
+    ]) {
+      m.remove();
+    }
     map?.remove();
   });
 </script>

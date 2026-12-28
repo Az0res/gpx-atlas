@@ -5,8 +5,11 @@
     computeSegmentStats,
     formatDist,
     formatEle,
+    formatSignedDist,
+    formatSignedEle,
     haversineM,
     type DetailPoint,
+    type TrackRole,
     type Waypoint,
   } from '../types';
   import { resolveWaypointIcon } from '../waypointIcons';
@@ -15,6 +18,19 @@
     title: string;
     points: DetailPoint[];
     waypoints?: Waypoint[];
+    composedSpans?: {
+      startIdx: number;
+      endIdx: number;
+      color: string;
+      role: TrackRole;
+      name: string;
+    }[];
+    deltaBadge?: { distM: number; ascentM: number } | null;
+    profileModeToggle?: {
+      mode: 'composed' | 'track';
+      trackName: string;
+      onChange: (m: 'composed' | 'track') => void;
+    } | null;
     splitMode: boolean;
     splitIndices: number[];
     hoverIndex: number | null;
@@ -43,6 +59,9 @@
     title,
     points,
     waypoints = [],
+    composedSpans = [],
+    deltaBadge = null,
+    profileModeToggle = null,
     splitMode,
     splitIndices,
     hoverIndex,
@@ -136,6 +155,57 @@
     [...splitIndices].filter((i) => i > 0 && i < points.length - 1).sort((a, b) => a - b),
   );
 
+  function buildSvgPathsForRange(start: number, end: number): {
+    linePath: string;
+    areaPath: string;
+  } {
+    const clampedStart = Math.max(0, Math.min(points.length - 1, start));
+    const clampedEnd = Math.max(clampedStart, Math.min(points.length - 1, end));
+    const sampled: number[] = [clampedStart];
+    for (const ci of chartIndices) {
+      if (ci > clampedStart && ci < clampedEnd) sampled.push(ci);
+    }
+    if (sampled[sampled.length - 1] !== clampedEnd) sampled.push(clampedEnd);
+
+    const lineParts: string[] = [];
+    const areaParts: string[] = [];
+    const baseY = (PAD_T + PH).toFixed(1);
+
+    let subCoords: string[] = [];
+    let subX0 = '';
+    let subX1 = '';
+    let prevSeg: number | null = null;
+
+    const flushSub = () => {
+      if (subCoords.length >= 2) {
+        const lp = `M ${subCoords.join(' L ')}`;
+        lineParts.push(lp);
+        areaParts.push(`${lp} L ${subX1},${baseY} L ${subX0},${baseY} Z`);
+      }
+      subCoords = [];
+    };
+
+    for (const idx of sampled) {
+      const p = points[idx];
+      const segId = p.seg_idx ?? 0;
+      const xStr = xForDist(p.cum_dist_m).toFixed(1);
+      const yStr = yForEle(p.has_ele ? p.ele : eleBounds.min).toFixed(1);
+      if (prevSeg !== null && segId !== prevSeg) {
+        flushSub();
+      }
+      if (subCoords.length === 0) subX0 = xStr;
+      subX1 = xStr;
+      subCoords.push(`${xStr},${yStr}`);
+      prevSeg = segId;
+    }
+    flushSub();
+
+    return {
+      linePath: lineParts.join(' '),
+      areaPath: areaParts.join(' '),
+    };
+  }
+
   // Per-day segment paths & live stats
   const daySegments = $derived.by(() => {
     if (points.length < 2) return [];
@@ -157,50 +227,7 @@
       const slice = points.slice(start, end + 1);
       const st = computeSegmentStats(slice);
       const color = sortedSplits.length > 0 ? DAY_PALETTE[i % DAY_PALETTE.length] : '#38bdf8';
-
-      // Build sampled polyline inside [start, end]
-      const sampled: number[] = [start];
-      for (const ci of chartIndices) {
-        if (ci > start && ci < end) sampled.push(ci);
-      }
-      if (sampled[sampled.length - 1] !== end) sampled.push(end);
-
-      // Build SVG line & area paths breaking cleanly across disjoint GPX segments
-      const lineParts: string[] = [];
-      const areaParts: string[] = [];
-      const baseY = (PAD_T + PH).toFixed(1);
-
-      let subCoords: string[] = [];
-      let subX0 = '';
-      let subX1 = '';
-      let prevSeg: number | null = null;
-
-      const flushSub = () => {
-        if (subCoords.length >= 2) {
-          const lp = `M ${subCoords.join(' L ')}`;
-          lineParts.push(lp);
-          areaParts.push(`${lp} L ${subX1},${baseY} L ${subX0},${baseY} Z`);
-        }
-        subCoords = [];
-      };
-
-      for (const idx of sampled) {
-        const p = points[idx];
-        const segId = p.seg_idx ?? 0;
-        const xStr = xForDist(p.cum_dist_m).toFixed(1);
-        const yStr = yForEle(p.has_ele ? p.ele : eleBounds.min).toFixed(1);
-        if (prevSeg !== null && segId !== prevSeg) {
-          flushSub();
-        }
-        if (subCoords.length === 0) subX0 = xStr;
-        subX1 = xStr;
-        subCoords.push(`${xStr},${yStr}`);
-        prevSeg = segId;
-      }
-      flushSub();
-
-      const linePath = lineParts.join(' ');
-      const areaPath = areaParts.join(' ');
+      const { linePath, areaPath } = buildSvgPathsForRange(start, end);
 
       segs.push({
         dayNum: i + 1,
@@ -216,6 +243,40 @@
       start = end;
     });
     return segs;
+  });
+
+  // Render segments: color-coded composed route spans (blue main / green shortcut / orange alt / red bailout) when not splitting days
+  const chartRenderSegments = $derived.by(() => {
+    if (points.length < 2) return [];
+    if (sortedSplits.length === 0 && composedSpans.length > 0) {
+      return composedSpans
+        .map((sp) => {
+          const { linePath, areaPath } = buildSvgPathsForRange(sp.startIdx, sp.endIdx);
+          return {
+            color: sp.color,
+            role: sp.role,
+            name: sp.name,
+            linePath,
+            areaPath,
+          };
+        })
+        .filter((s) => Boolean(s.linePath));
+    }
+    return daySegments.map((s) => ({
+      color: s.color,
+      role: 'main' as TrackRole,
+      name: `Day ${s.dayNum}`,
+      linePath: s.linePath,
+      areaPath: s.areaPath,
+    }));
+  });
+
+  const hoverSpan = $derived.by(() => {
+    if (hoverIndex === null || composedSpans.length === 0) return null;
+    const match = composedSpans.find(
+      (sp) => sp.role !== 'main' && hoverIndex >= sp.startIdx && hoverIndex <= sp.endIdx,
+    );
+    return match ?? null;
   });
 
   const selectionStats = $derived.by(() => {
@@ -425,12 +486,44 @@
       <div class="title-group">
         <strong class="track-title" title={title}>{title}</strong>
         <span class="stat-pill">{formatDist(fullStats.distanceM)}</span>
+        {#if deltaBadge}
+          <span
+            class="delta-pill"
+            class:delta-shorter={deltaBadge.distM < -50}
+            class:delta-longer={deltaBadge.distM > 50}
+            title="Net change vs Main route"
+          >
+            {formatSignedDist(deltaBadge.distM)}{Math.abs(deltaBadge.ascentM) >= 5
+              ? ` · ${formatSignedEle(deltaBadge.ascentM)}`
+              : ''}
+          </span>
+        {/if}
         {#if fullStats.hasEle}
           <span class="stat-pill up">+{formatEle(fullStats.ascentM)}</span>
           <span class="stat-pill down">-{formatEle(fullStats.descentM)}</span>
           <span class="muted small hide-sm">
             {formatEle(fullStats.minEleM)}–{formatEle(fullStats.maxEleM)}
           </span>
+        {/if}
+
+        {#if profileModeToggle}
+          <div class="seg-toggle" role="group" aria-label="Elevation profile scope">
+            <button
+              class="small"
+              class:active={profileModeToggle.mode === 'composed'}
+              onclick={() => profileModeToggle.onChange('composed')}
+            >
+              Whole Route
+            </button>
+            <button
+              class="small"
+              class:active={profileModeToggle.mode === 'track'}
+              onclick={() => profileModeToggle.onChange('track')}
+              title="Show elevation of {profileModeToggle.trackName} only"
+            >
+              Track
+            </button>
+          </div>
         {/if}
 
         {#if hoveredWpt}
@@ -464,6 +557,11 @@
           </span>
         {:else if hoverPt}
           <span class="hover-pill small">
+            {#if hoverSpan}
+              <span class="span-tag" style="border-color:{hoverSpan.color};color:{hoverSpan.color}">
+                {hoverSpan.name}
+              </span>
+            {/if}
             {formatDist(hoverPt.cum_dist_m)} · {hoverPt.has_ele ? formatEle(hoverPt.ele) : '—'} ·
             {hoverPt.grade_pct >= 0 ? '+' : ''}{hoverPt.grade_pct.toFixed(1)}%
           </span>
@@ -619,10 +717,10 @@
             </text>
           {/each}
 
-          <!-- Colored elevation fills & lines per day segment -->
-          {#each daySegments as seg}
-            <path d={seg.areaPath} fill={seg.color} fill-opacity="0.22" />
-            <path d={seg.linePath} fill="none" stroke={seg.color} stroke-width="2.2" />
+          <!-- Colored elevation fills & lines per composed span or day segment -->
+          {#each chartRenderSegments as seg}
+            <path d={seg.areaPath} fill={seg.color} fill-opacity="0.24" />
+            <path d={seg.linePath} fill="none" stroke={seg.color} stroke-width="2.3" />
           {/each}
 
           <!-- Drag-selection overlay -->
@@ -780,6 +878,60 @@
     padding: 2px 6px;
     font-size: 11.5px;
     font-weight: 600;
+  }
+
+  .delta-pill {
+    border-radius: 6px;
+    padding: 2px 6px;
+    font-size: 11px;
+    font-weight: 700;
+    background: rgba(148, 163, 184, 0.16);
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    color: #e2e8f0;
+  }
+
+  .delta-pill.delta-shorter {
+    background: rgba(34, 197, 94, 0.16);
+    border-color: rgba(34, 197, 94, 0.45);
+    color: #86efac;
+  }
+
+  .delta-pill.delta-longer {
+    background: rgba(249, 115, 22, 0.16);
+    border-color: rgba(249, 115, 22, 0.45);
+    color: #fdba74;
+  }
+
+  .seg-toggle {
+    display: inline-flex;
+    gap: 2px;
+    background: #0b1222;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 2px;
+  }
+
+  .seg-toggle button {
+    border: none;
+    background: transparent;
+    padding: 2px 7px;
+    font-size: 11px;
+    border-radius: 5px;
+  }
+
+  .seg-toggle button.active {
+    background: rgba(56, 189, 248, 0.22);
+    color: #e0f2fe;
+  }
+
+  .span-tag {
+    display: inline-block;
+    border: 1px solid;
+    border-radius: 4px;
+    padding: 0 5px;
+    margin-right: 4px;
+    font-size: 10.5px;
+    font-weight: 700;
   }
 
   .up {

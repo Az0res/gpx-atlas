@@ -8,6 +8,9 @@
     formatActivityLabel,
     formatDist,
     formatEle,
+    formatSignedDist,
+    formatSignedEle,
+    roleColor,
     type Facets,
     type HealthInfo,
     type ImportReport,
@@ -23,6 +26,7 @@
     type WaypointCategory,
     type WaypointIconId,
   } from '../types';
+  import type { ComposedProjectRoute, ItineraryWaypoint } from '../routeComposer';
   import { categoryForIcon, resolveWaypointIcon } from '../waypointIcons';
 
   export type SidebarTab = 'archive' | 'plan' | 'waypoints' | 'import';
@@ -39,6 +43,9 @@
     shareDir: string;
     activeTrack: Track | null;
     activeTrip: TripDetail | null;
+    composedRoute?: ComposedProjectRoute | null;
+    editingTrackId?: number | null;
+    hoveredVariantId?: number | null;
     activeWaypoints: Waypoint[];
     discoveredPOIs: POI[];
     poiNotice: string;
@@ -70,6 +77,12 @@
     onFilterChange: (f: TrackFilters) => void;
     onSelectTrack: (id: number) => void;
     onFocusProjectTrack?: (id: number) => void;
+    onEditProjectTrack?: (id: number | null) => void;
+    onToggleVariant?: (id: number) => void;
+    onResetVariants?: () => void;
+    onHoverVariant?: (id: number | null) => void;
+    onDownloadComposed?: () => void;
+    onSplitComposed?: () => void;
     onSelectTrip: (id: number) => void;
     onAutoSelectCandidate?: (
       top: { kind: 'trip' | 'track'; id: number } | null,
@@ -149,6 +162,9 @@
     shareDir,
     activeTrack,
     activeTrip,
+    composedRoute = null,
+    editingTrackId = null,
+    hoveredVariantId = null,
     activeWaypoints,
     discoveredPOIs,
     poiNotice,
@@ -177,6 +193,12 @@
     onFilterChange,
     onSelectTrack,
     onFocusProjectTrack,
+    onEditProjectTrack,
+    onToggleVariant,
+    onResetVariants,
+    onHoverVariant,
+    onDownloadComposed,
+    onSplitComposed,
     onSelectTrip,
     onAutoSelectCandidate,
     onUpdateTrackMeta,
@@ -226,6 +248,23 @@
   let dragOver = $state(false);
   let expandedTrips = $state<Record<number, boolean>>({});
   let expandedCountries = $state<Record<string, boolean>>({});
+  let itineraryOpen = $state(true);
+
+  const itineraryByWptId = $derived.by(() => {
+    const m = new Map<number, ItineraryWaypoint>();
+    if (!composedRoute) return m;
+    for (const item of composedRoute.itinerary) {
+      if (item.waypoint.id) m.set(item.waypoint.id, item);
+    }
+    return m;
+  });
+
+  const projectMainTracks = $derived.by(() => {
+    if (!activeTrip) return [];
+    return activeTrip.tracks
+      .filter((t) => !t.track_role || t.track_role === 'main')
+      .sort((a, b) => (a.day_order ?? 999999) - (b.day_order ?? 999999) || a.id - b.id);
+  });
 
   // Inline track rename state
   let trackNameDraft = $state('');
@@ -612,46 +651,267 @@
           </div>
         </div>
 
-        <!-- Active Project card (all project tracks selected together, click any individual track to focus/edit) -->
+        <!-- Active Project Route Composer card -->
         {#if activeTrip}
+          {@const cStats = composedRoute?.composedStats}
+          {@const distM = cStats ? cStats.distanceM : activeTrip.trip.total_distance_m}
+          {@const ascM = cStats ? cStats.ascentM : activeTrip.trip.total_ascent_m}
+          {@const descM = cStats ? cStats.descentM : activeTrip.trip.total_descent_m}
+          {@const hasActiveVars = Boolean(composedRoute?.hasActiveVariants)}
+          {@const activeVarSet = new Set(composedRoute?.activeVariantIds ?? [])}
+          {@const onRouteCount = composedRoute?.onRouteWaypoints.length ?? 0}
+          {@const bypassedCount = composedRoute?.bypassedWaypointIds.size ?? 0}
+
           <div class="card active-card">
             <div class="row-between">
-              <strong class="ellipsis">🗺 {activeTrip.trip.name}</strong>
-              <span class="chip">Project · {activeTrip.tracks.length}</span>
+              <strong class="ellipsis" title={activeTrip.trip.name}>🗺 {activeTrip.trip.name}</strong>
+              <div class="row-inline">
+                {#if hasActiveVars && onResetVariants}
+                  <button
+                    class="link-btn small"
+                    onclick={onResetVariants}
+                    title="Reset back to pure Main route"
+                  >
+                    Reset
+                  </button>
+                {/if}
+                <span class="chip">{activeTrip.tracks.length} tracks</span>
+              </div>
             </div>
-            <div class="muted small">
-              {activeTrip.trip.country}
-              {activeTrip.trip.trip_date ? `· ${activeTrip.trip.trip_date}` : ''}
-              · {formatDist(activeTrip.trip.total_distance_m)}
-              · +{formatEle(activeTrip.trip.total_ascent_m)}
+
+            <!-- Live Composed Route Totals -->
+            <div class="proj-stats-grid">
+              <div class="proj-stat">
+                <div class="muted" style="font-size:10px">Distance</div>
+                <strong>{formatDist(distM)}</strong>
+                {#if hasActiveVars && composedRoute}
+                  <div
+                    class="delta-mini"
+                    class:shorter={composedRoute.deltaDistM < -50}
+                    class:longer={composedRoute.deltaDistM > 50}
+                  >
+                    {formatSignedDist(composedRoute.deltaDistM)}
+                  </div>
+                {/if}
+              </div>
+              <div class="proj-stat">
+                <div class="muted" style="font-size:10px">Ascent</div>
+                <strong style="color:#4ade80">+{formatEle(ascM)}</strong>
+                {#if hasActiveVars && composedRoute && Math.abs(composedRoute.deltaAscentM) >= 5}
+                  <div
+                    class="delta-mini"
+                    class:shorter={composedRoute.deltaAscentM < 0}
+                    class:longer={composedRoute.deltaAscentM > 0}
+                  >
+                    {formatSignedEle(composedRoute.deltaAscentM)}
+                  </div>
+                {/if}
+              </div>
+              <div class="proj-stat">
+                <div class="muted" style="font-size:10px">Descent</div>
+                <strong style="color:#fb923c">-{formatEle(descM)}</strong>
+                {#if hasActiveVars && composedRoute && Math.abs(composedRoute.deltaDescentM) >= 5}
+                  <div
+                    class="delta-mini"
+                    class:shorter={composedRoute.deltaDescentM < 0}
+                    class:longer={composedRoute.deltaDescentM > 0}
+                  >
+                    {formatSignedEle(composedRoute.deltaDescentM)}
+                  </div>
+                {/if}
+              </div>
             </div>
+
+            <!-- Main route row(s) -->
             <div class="proj-track-list">
-              {#each activeTrip.tracks as ptr}
-                {@const rm = roleMeta(ptr.track_role)}
-                <button
-                  class="day-row"
-                  class:selected={activeTrack?.id === ptr.id}
-                  onclick={() =>
-                    onFocusProjectTrack ? onFocusProjectTrack(ptr.id) : onSelectTrack(ptr.id)}
-                  title="Focus this track to inspect & edit (keeps all project tracks selected)"
-                >
-                  <span class="swatch" style="background:{ptr.color || '#38bdf8'}"></span>
-                  <span class="ellipsis">{ptr.name}</span>
-                  {#if ptr.track_role && ptr.track_role !== 'main'}
-                    <span
-                      class="role-badge"
-                      style="border-color:{rm.color};color:{rm.color}"
-                    >
-                      {rm.short}
-                    </span>
-                  {/if}
+              {#each projectMainTracks as ptr}
+                <div class="proj-main-row" class:editing={editingTrackId === ptr.id}>
+                  <span class="swatch" style="background:{roleColor('main', ptr.color)}"></span>
+                  <span class="ellipsis" style="flex:1;font-weight:600">{ptr.name}</span>
                   <span class="muted small">{formatDist(ptr.distance_m)}</span>
-                </button>
+                  <button
+                    class="icon-btn tiny"
+                    class:active={editingTrackId === ptr.id}
+                    onclick={() => onEditProjectTrack?.(editingTrackId === ptr.id ? null : ptr.id)}
+                    title={editingTrackId === ptr.id ? 'Close track editor' : 'Edit this track'}
+                  >
+                    ✎
+                  </button>
+                </div>
               {/each}
             </div>
+
+            <!-- Variants (Shortcuts / Alternatives / Bailouts) with toggle checkboxes + net deltas -->
+            {#if composedRoute && composedRoute.variants.length > 0}
+              <div class="proj-subhead">
+                <span class="sec-label" style="margin:0">Shortcuts & Alternatives</span>
+                <span class="muted" style="font-size:10px">click to toggle</span>
+              </div>
+              <div class="variant-list">
+                {#each composedRoute.variants as v}
+                  {@const checked = activeVarSet.has(v.track.id)}
+                  {@const rm = roleMeta(v.role)}
+                  <div
+                    class="variant-row"
+                    class:checked
+                    class:hovered={hoveredVariantId === v.track.id}
+                    class:editing={editingTrackId === v.track.id}
+                    style="--var-color:{v.color}"
+                    role="presentation"
+                    onmouseenter={() => onHoverVariant?.(v.track.id)}
+                    onmouseleave={() => onHoverVariant?.(null)}
+                  >
+                    <button
+                      type="button"
+                      class="variant-toggle-btn"
+                      onclick={() =>
+                        v.mode !== 'detached'
+                          ? onToggleVariant?.(v.track.id)
+                          : onEditProjectTrack?.(editingTrackId === v.track.id ? null : v.track.id)}
+                      title={v.mode === 'detached'
+                        ? 'Detached from main route — click to edit'
+                        : checked
+                          ? 'Click to remove from active route'
+                          : 'Click to take this variant on active route'}
+                    >
+                      <span class="var-check" class:checked class:detached={v.mode === 'detached'}>
+                        {#if v.mode === 'detached'}
+                          •
+                        {:else if checked}
+                          ✓
+                        {/if}
+                      </span>
+                      <div class="var-body">
+                        <div class="var-top">
+                          <span class="ellipsis var-name">{v.track.name}</span>
+                          {#if v.mode !== 'detached'}
+                            <span
+                              class="var-delta"
+                              class:shorter={v.deltaDistM < -50}
+                              class:longer={v.deltaDistM > 50}
+                            >
+                              {formatSignedDist(v.deltaDistM)}
+                            </span>
+                          {:else}
+                            <span class="muted" style="font-size:10px">detached</span>
+                          {/if}
+                        </div>
+                        <div class="var-meta muted">
+                          <span class="role-badge" style="border-color:{rm.color};color:{rm.color}">
+                            {rm.short}
+                          </span>
+                          <span>{formatDist(v.variantDistM)}</span>
+                          {#if v.mode !== 'detached' && Math.abs(v.deltaAscentM) >= 5}
+                            <span>· {formatSignedEle(v.deltaAscentM)}</span>
+                          {/if}
+                          {#if v.mode === 'splice'}
+                            <span>· km {v.startKmOnMain.toFixed(0)}–{v.endKmOnMain.toFixed(0)}</span>
+                          {:else if v.mode === 'bailout'}
+                            <span>· exit @ km {v.startKmOnMain.toFixed(0)}</span>
+                          {/if}
+                        </div>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      class="icon-btn tiny"
+                      class:active={editingTrackId === v.track.id}
+                      onclick={() =>
+                        onEditProjectTrack?.(editingTrackId === v.track.id ? null : v.track.id)}
+                      title={editingTrackId === v.track.id ? 'Close track editor' : 'Edit this track'}
+                    >
+                      ✎
+                    </button>
+                  </div>
+                {/each}
+              </div>
+            {:else if activeTrip.tracks.length > projectMainTracks.length}
+              <div class="muted small">Calculating shortcuts & deltas…</div>
+            {/if}
+
+            <!-- Collapsible Waypoint Itinerary along Composed Route -->
+            {#if composedRoute && composedRoute.itinerary.length > 0}
+              <div class="itinerary-box">
+                <button
+                  type="button"
+                  class="itinerary-head"
+                  onclick={() => (itineraryOpen = !itineraryOpen)}
+                >
+                  <span>
+                    {itineraryOpen ? '▾' : '▸'} <strong>Itinerary</strong> · {onRouteCount} on route
+                  </span>
+                  {#if bypassedCount > 0}
+                    <span class="chip muted-chip">{bypassedCount} bypassed</span>
+                  {/if}
+                </button>
+                {#if itineraryOpen}
+                  <div class="itinerary-list">
+                    {#each composedRoute.itinerary as item}
+                      {@const w = item.waypoint}
+                      {@const meta = iconMeta(w.icon, w.category)}
+                      <button
+                        type="button"
+                        class="itin-row"
+                        class:bypassed={item.status === 'bypassed'}
+                        onclick={() => onFocusCoord(w.lon, w.lat)}
+                        title={item.status === 'on-route'
+                          ? `${w.name || meta.label} @ ${formatDist(item.cumDistM)} (leg ${formatDist(item.legDistM)}, +${formatEle(item.legAscentM)})`
+                          : `${w.name || meta.label} — bypassed by active route`}
+                      >
+                        <span class="itin-dot" style="background:{meta.color}">
+                          <svg
+                            width="10"
+                            height="10"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="2.2"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                            aria-hidden="true"
+                          >
+                            {@html meta.svgInner}
+                          </svg>
+                        </span>
+                        <span class="ellipsis itin-name">{w.name || meta.label}</span>
+                        {#if item.status === 'on-route'}
+                          <span class="itin-km">
+                            {formatDist(item.cumDistM)}
+                            <span class="muted"> (+{formatDist(item.legDistM)})</span>
+                          </span>
+                        {:else}
+                          <span class="bypass-tag">Bypassed</span>
+                        {/if}
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+            {/if}
+
             <div class="btn-wrap">
+              {#if composedRoute && onDownloadComposed}
+                <button
+                  class="small"
+                  class:success={hasActiveVars}
+                  class:primary={!hasActiveVars}
+                  onclick={onDownloadComposed}
+                  title="Download the active composed route + on-route waypoints as a single GPX"
+                >
+                  ⬇ Active GPX
+                </button>
+              {/if}
+              {#if composedRoute && onSplitComposed}
+                <button
+                  class="small"
+                  onclick={onSplitComposed}
+                  title="Split the currently active route combination into multi-day tracks"
+                >
+                  ✂ Split Active
+                </button>
+              {/if}
               <button
-                class="small primary"
+                class="small"
                 onclick={() => onAddVariantToTrip(activeTrip.trip.id, 'shortcut')}
               >
                 + Shortcut / Alt
@@ -659,18 +919,12 @@
               <a class="btn-link small" href="/api/trips/{activeTrip.trip.id}/download?mode=zip">
                 ⬇ ZIP
               </a>
-              <a
-                class="btn-link small"
-                href="/api/trips/{activeTrip.trip.id}/download?mode=combined"
-              >
-                ⬇ Combined GPX
-              </a>
               <button
                 class="small"
                 onclick={() => onCopyTripShare(activeTrip.trip.id)}
                 title="Copy all project GPX files into {shareDir}"
               >
-                📤 Share Copy
+                📤 Share
               </button>
               <button class="small danger" onclick={() => onDeleteTrip(activeTrip.trip.id)}>
                 Delete
@@ -679,14 +933,25 @@
           </div>
         {/if}
 
-        <!-- Active / Focused Track editor card -->
-        {#if activeTrack}
+        <!-- Active / Focused Track editor card (hidden in Project mode until user clicks ✎ on a track) -->
+        {#if activeTrack && (!activeTrip || editingTrackId === activeTrack.id)}
           <div class="card" class:active-card={!activeTrip} class:focused-track-card={Boolean(activeTrip)}>
             <div class="row-between">
               <span class="sec-label" style="margin:0">
                 {activeTrip ? 'Editing Track' : 'Selected Track'}
               </span>
-              <span class="chip">{activeTrack.status}</span>
+              <div class="row-inline">
+                <span class="chip">{activeTrack.status}</span>
+                {#if activeTrip && onEditProjectTrack}
+                  <button
+                    class="icon-btn tiny"
+                    onclick={() => onEditProjectTrack(null)}
+                    title="Close track editor"
+                  >
+                    ✕
+                  </button>
+                {/if}
+              </div>
             </div>
             <div class="rename-row">
               <input
@@ -816,13 +1081,15 @@
                               {@const rm = roleMeta(dtr.track_role)}
                               <button
                                 class="day-row"
-                                class:selected={activeTrack?.id === dtr.id}
+                                class:selected={editingTrackId === dtr.id || (!activeTrip && activeTrack?.id === dtr.id)}
                                 onclick={() =>
-                                  activeTrip?.trip.id === tp.id && onFocusProjectTrack
-                                    ? onFocusProjectTrack(dtr.id)
-                                    : onSelectTrack(dtr.id)}
+                                  activeTrip?.trip.id === tp.id && onEditProjectTrack
+                                    ? onEditProjectTrack(dtr.id)
+                                    : activeTrip?.trip.id === tp.id && onFocusProjectTrack
+                                      ? onFocusProjectTrack(dtr.id)
+                                      : onSelectTrack(dtr.id)}
                               >
-                                <span class="swatch" style="background:{dtr.color || '#38bdf8'}"></span>
+                                <span class="swatch" style="background:{roleColor(dtr.track_role, dtr.color)}"></span>
                                 <span class="ellipsis">{dtr.name}</span>
                                 {#if dtr.track_role && dtr.track_role !== 'main'}
                                   <span
@@ -849,7 +1116,7 @@
                       >
                         <div class="row-between" style="width:100%">
                           <span class="row-inline ellipsis">
-                            <span class="swatch" style="background:{tr.color || '#38bdf8'}"></span>
+                            <span class="swatch" style="background:{roleColor(tr.track_role, tr.color)}"></span>
                             <span class="ellipsis">{tr.name}</span>
                             {#if tr.track_role && tr.track_role !== 'main'}
                               <span
@@ -1175,7 +1442,8 @@
                     </div>
                   </div>
                 {:else}
-                  <div class="wpt-row">
+                  {@const itin = w.id ? itineraryByWptId.get(w.id) : undefined}
+                  <div class="wpt-row" class:bypassed-wpt={itin?.status === 'bypassed'}>
                     <button class="wpt-focus" onclick={() => onFocusCoord(w.lon, w.lat)}>
                       <span class="dot" style="background:{meta.color}">
                         <svg
@@ -1198,6 +1466,11 @@
                         </div>
                         <div class="muted" style="font-size:10.5px">
                           {meta.label}{w.has_ele ? ` · ${formatEle(w.ele)}` : ''}
+                          {#if itin?.status === 'on-route'}
+                            · km {(itin.cumDistM / 1000).toFixed(1)} (+{formatDist(itin.legDistM)})
+                          {:else if itin?.status === 'bypassed'}
+                            · Bypassed
+                          {/if}
                         </div>
                       </div>
                     </button>
@@ -1869,6 +2142,275 @@
     border-radius: 999px;
     border: 1px solid;
     flex-shrink: 0;
+  }
+
+  .proj-stats-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 5px;
+    background: rgba(11, 18, 34, 0.78);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 5px;
+    text-align: center;
+  }
+
+  .proj-stat {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 1px;
+  }
+
+  .delta-mini {
+    font-size: 10px;
+    font-weight: 700;
+    color: #cbd5e1;
+  }
+
+  .delta-mini.shorter {
+    color: #4ade80;
+  }
+
+  .delta-mini.longer {
+    color: #fb923c;
+  }
+
+  .proj-main-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 6px;
+    border-radius: 7px;
+    background: rgba(15, 23, 42, 0.55);
+    border: 1px solid rgba(59, 130, 246, 0.25);
+    font-size: 12px;
+  }
+
+  .proj-main-row.editing {
+    border-color: var(--accent);
+    background: rgba(56, 189, 248, 0.14);
+  }
+
+  .proj-subhead {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-top: 2px;
+  }
+
+  .variant-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .variant-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 4px 3px 4px;
+    border-radius: 8px;
+    background: rgba(15, 23, 42, 0.52);
+    border: 1px solid var(--border);
+    transition: border-color 0.12s ease, background 0.12s ease;
+  }
+
+  .variant-row.hovered {
+    border-color: var(--var-color, #22c55e);
+    background: rgba(30, 41, 59, 0.88);
+  }
+
+  .variant-row.checked {
+    border-color: var(--var-color, #22c55e);
+    background: rgba(15, 23, 42, 0.85);
+    box-shadow: inset 3px 0 0 var(--var-color, #22c55e);
+  }
+
+  .variant-row.editing {
+    outline: 1px solid var(--accent);
+  }
+
+  .variant-toggle-btn {
+    flex: 1;
+    min-width: 0;
+    border: none;
+    background: transparent;
+    padding: 2px 3px;
+    justify-content: flex-start;
+    align-items: center;
+    gap: 7px;
+    text-align: left;
+  }
+
+  .variant-toggle-btn:hover {
+    background: transparent;
+  }
+
+  .var-check {
+    width: 17px;
+    height: 17px;
+    border-radius: 5px;
+    border: 1.8px solid var(--var-color, #22c55e);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    font-weight: 800;
+    color: #0f172a;
+    flex-shrink: 0;
+    background: rgba(15, 23, 42, 0.7);
+  }
+
+  .var-check.checked {
+    background: var(--var-color, #22c55e);
+    color: #0f172a;
+  }
+
+  .var-check.detached {
+    border-style: dashed;
+    color: var(--muted);
+  }
+
+  .var-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .var-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .var-name {
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .var-delta {
+    font-size: 11px;
+    font-weight: 700;
+    flex-shrink: 0;
+    color: #cbd5e1;
+  }
+
+  .var-delta.shorter {
+    color: #4ade80;
+  }
+
+  .var-delta.longer {
+    color: #fb923c;
+  }
+
+  .var-meta {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 10.5px;
+    flex-wrap: wrap;
+  }
+
+  button.tiny {
+    padding: 3px 5px;
+    font-size: 11px;
+    flex-shrink: 0;
+  }
+
+  .itinerary-box {
+    border-top: 1px solid var(--border);
+    padding-top: 5px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .itinerary-head {
+    width: 100%;
+    border: none;
+    background: transparent;
+    padding: 2px 3px;
+    justify-content: space-between;
+    font-size: 11.5px;
+  }
+
+  .itinerary-head:hover {
+    background: rgba(148, 163, 184, 0.08);
+  }
+
+  .muted-chip {
+    font-size: 10px;
+    color: var(--muted);
+  }
+
+  .itinerary-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    max-height: 155px;
+    overflow-y: auto;
+  }
+
+  .itin-row {
+    width: 100%;
+    border: none;
+    background: rgba(15, 23, 42, 0.42);
+    padding: 3px 6px;
+    justify-content: flex-start;
+    gap: 6px;
+    font-size: 11.5px;
+  }
+
+  .itin-row:hover {
+    background: rgba(56, 189, 248, 0.14);
+  }
+
+  .itin-row.bypassed {
+    opacity: 0.48;
+  }
+
+  .itin-row.bypassed .itin-name {
+    text-decoration: line-through;
+  }
+
+  .itin-dot {
+    width: 17px;
+    height: 17px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: #fff;
+    flex-shrink: 0;
+  }
+
+  .itin-name {
+    flex: 1;
+    text-align: left;
+  }
+
+  .itin-km {
+    font-size: 10.5px;
+    font-weight: 600;
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  .bypass-tag {
+    font-size: 9.5px;
+    padding: 0 5px;
+    border-radius: 999px;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    color: var(--muted);
+    flex-shrink: 0;
+  }
+
+  .wpt-row.bypassed-wpt {
+    opacity: 0.55;
   }
 
   .share-box {

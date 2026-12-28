@@ -231,6 +231,9 @@ CREATE VIRTUAL TABLE IF NOT EXISTS timeline_rtree USING rtree(
 	// Non-destructive migrations for existing SQLite databases
 	_, _ = s.db.Exec(`ALTER TABLE tracks ADD COLUMN track_role TEXT NOT NULL DEFAULT 'main'`)
 	_, _ = s.db.Exec(`ALTER TABLE waypoints ADD COLUMN icon TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`UPDATE tracks SET color = '#22c55e' WHERE track_role = 'shortcut' AND color IN ('#f59e0b', '')`)
+	_, _ = s.db.Exec(`UPDATE tracks SET color = '#f97316' WHERE track_role = 'alternative' AND color IN ('#ec4899', '')`)
+	_, _ = s.db.Exec(`UPDATE tracks SET color = '#ef4444' WHERE track_role = 'bailout' AND color IN ('#14b8a6', '')`)
 	return nil
 }
 

@@ -860,13 +860,13 @@ func detectRoleFromFilename(filename string) string {
 func RoleColor(role string) string {
 	switch role {
 	case "shortcut":
-		return "#f59e0b" // Amber
+		return "#22c55e" // Green
 	case "alternative":
-		return "#ec4899" // Pink
+		return "#f97316" // Orange
 	case "bailout":
-		return "#14b8a6" // Teal
+		return "#ef4444" // Red
 	default:
-		return "#38bdf8"
+		return "#2563eb" // Blue
 	}
 }
 

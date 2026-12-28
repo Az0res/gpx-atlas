@@ -241,11 +241,41 @@ export const ACTIVITY_OPTIONS: { id: ActivityType; label: string; color: string 
 ];
 
 export const TRACK_ROLES: { id: TrackRole; label: string; short: string; color: string }[] = [
-  { id: 'main', label: 'Main Route', short: 'Main', color: '#38bdf8' },
-  { id: 'shortcut', label: 'Shortcut', short: 'Shortcut', color: '#f59e0b' },
-  { id: 'alternative', label: 'Alternative', short: 'Alt', color: '#ec4899' },
-  { id: 'bailout', label: 'Bailout', short: 'Bailout', color: '#14b8a6' },
+  { id: 'main', label: 'Main Route', short: 'Main', color: '#3b82f6' },
+  { id: 'shortcut', label: 'Shortcut', short: 'Shortcut', color: '#22c55e' },
+  { id: 'alternative', label: 'Alternative', short: 'Alt', color: '#f97316' },
+  { id: 'bailout', label: 'Bailout', short: 'Bailout', color: '#ef4444' },
 ];
+
+export function roleColor(role?: string | null, fallback = '#2563eb'): string {
+  switch (role) {
+    case 'shortcut':
+      return '#22c55e';
+    case 'alternative':
+      return '#f97316';
+    case 'bailout':
+      return '#ef4444';
+    case 'main':
+      return fallback || '#2563eb';
+    default:
+      return fallback || '#2563eb';
+  }
+}
+
+export function formatSignedDist(meters: number): string {
+  if (!Number.isFinite(meters)) return '0 km';
+  const sign = meters > 0 ? '+' : meters < 0 ? '-' : '';
+  const abs = Math.abs(meters);
+  if (abs < 1000) return `${sign}${Math.round(abs)} m`;
+  return `${sign}${(abs / 1000).toFixed(1)} km`;
+}
+
+export function formatSignedEle(meters: number): string {
+  if (!Number.isFinite(meters)) return '0 m';
+  const rounded = Math.round(meters);
+  if (rounded === 0) return '0 m';
+  return `${rounded > 0 ? '+' : ''}${rounded} m`;
+}
 
 export const ACTIVITY_COLORS: Record<string, string> = {
   hiking: '#16a34a',
