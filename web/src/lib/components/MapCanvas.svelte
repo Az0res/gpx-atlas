@@ -1,11 +1,11 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
+  import { mount, onDestroy, onMount, unmount } from 'svelte';
   import maplibregl from 'maplibre-gl';
   import { registerSlopeProtocol } from '../slopeProtocol';
+  import WaypointEditorPopup from './WaypointEditorPopup.svelte';
   import {
     ACTIVITY_COLORS,
     DAY_PALETTE,
-    WAYPOINT_CATEGORIES,
     formatDist,
     formatEle,
     haversineM,
@@ -18,7 +18,9 @@
     type RouteSegmentData,
     type Waypoint,
     type WaypointCategory,
+    type WaypointIconId,
   } from '../types';
+  import { renderWaypointIconSvg, resolveWaypointIcon } from '../waypointIcons';
 
   interface Props {
     overlays: OverlayState;
@@ -43,17 +45,38 @@
     hasTargetForImport: boolean;
     targetLabel: string;
     searchPlace?: GeocodeResult | null;
+    newWptIcon?: WaypointIconId;
+    newWptName?: string;
+    newWptDesc?: string;
     onSelectTrack: (trackId: number) => void;
     onMapClickPlan: (lat: number, lon: number) => void;
     onMovePlannerNode: (index: number, lat: number, lon: number) => void;
     onRemovePlannerNode?: (index: number) => void;
-    onMapClickWaypoint: (lat: number, lon: number) => void;
+    onCreateWaypoint: (data: {
+      name: string;
+      desc: string;
+      icon: WaypointIconId;
+      category: WaypointCategory;
+      lat: number;
+      lon: number;
+      ele?: number;
+      has_ele?: boolean;
+    }) => void;
     onAddSplitIndex: (pointIndex: number) => void;
     onRemoveSplitIndex: (pointIndex: number) => void;
     onImportPOI: (poi: POI) => void;
     onUpdateWaypoint: (
       wpt: Waypoint,
-      patch: { name: string; desc: string; category: WaypointCategory },
+      patch: {
+        name: string;
+        desc: string;
+        category: WaypointCategory;
+        icon: WaypointIconId;
+        lat?: number;
+        lon?: number;
+        ele?: number;
+        has_ele?: boolean;
+      },
     ) => void;
     onDeleteWaypoint: (wpt: Waypoint) => void;
     onBBoxChange: (bbox: [number, number, number, number], zoom: number) => void;
@@ -76,11 +99,14 @@
     hasTargetForImport,
     targetLabel,
     searchPlace = null,
+    newWptIcon = 'camp',
+    newWptName = '',
+    newWptDesc = '',
     onSelectTrack,
     onMapClickPlan,
     onMovePlannerNode,
     onRemovePlannerNode,
-    onMapClickWaypoint,
+    onCreateWaypoint,
     onAddSplitIndex,
     onRemoveSplitIndex,
     onImportPOI,
@@ -92,7 +118,10 @@
   let container: HTMLDivElement;
   let map: maplibregl.Map | null = null;
   let mapReady = $state(false);
+  let currentZoom = $state(6);
   let activePopup: maplibregl.Popup | null = null;
+  let activePopupCleanup: (() => void) | null = null;
+  let pendingWptMarker: maplibregl.Marker | null = null;
 
   let nodeMarkers: maplibregl.Marker[] = [];
   let wptMarkers: maplibregl.Marker[] = [];
@@ -413,7 +442,9 @@
   function emitBBox() {
     if (!map) return;
     const b = map.getBounds();
-    onBBoxChange([b.getWest(), b.getSouth(), b.getEast(), b.getNorth()], map.getZoom());
+    const z = map.getZoom();
+    currentZoom = z;
+    onBBoxChange([b.getWest(), b.getSouth(), b.getEast(), b.getNorth()], z);
   }
 
   function findClosestPointIndex(lat: number, lon: number, pts: DetailPoint[]): number {
@@ -481,7 +512,7 @@
       }
 
       if (interactionMode === 'waypoint') {
-        onMapClickWaypoint(e.lngLat.lat, e.lngLat.lng);
+        openCreateWaypointPopup(e.lngLat.lat, e.lngLat.lng);
         return;
       }
 
@@ -507,9 +538,19 @@
     });
   });
 
+  function closeActivePopup() {
+    const cleanup = activePopupCleanup;
+    activePopupCleanup = null;
+    if (cleanup) cleanup();
+    activePopup?.remove();
+    activePopup = null;
+    pendingWptMarker?.remove();
+    pendingWptMarker = null;
+  }
+
   function showTrackPopup(lngLat: maplibregl.LngLat, props: Record<string, unknown>) {
     if (!map) return;
-    activePopup?.remove();
+    closeActivePopup();
 
     const id = Number(props.id);
     const role = String(props.track_role || 'main');
@@ -552,13 +593,16 @@
       .replaceAll('"', '&quot;');
   }
 
-  // Update cursor when interactionMode changes
+  // Update cursor when interactionMode changes; dismiss pending create popup if leaving waypoint mode
   $effect(() => {
     if (!map || !mapReady) return;
     map.getCanvas().style.cursor =
       interactionMode === 'plan' || interactionMode === 'waypoint' || interactionMode === 'split'
         ? 'crosshair'
         : '';
+    if (interactionMode !== 'waypoint' && pendingWptMarker) {
+      closeActivePopup();
+    }
   });
 
   // Sync base maps, stacked overlays, slope shading, GPX visibility/colors, Timeline heatmap
@@ -813,8 +857,117 @@
     });
   });
 
-  function categoryMeta(cat: string) {
-    return WAYPOINT_CATEGORIES.find((c) => c.id === cat) ?? WAYPOINT_CATEGORIES[WAYPOINT_CATEGORIES.length - 1];
+  function buildLabeledMarkerEl(opts: {
+    kind: 'wpt' | 'poi';
+    icon?: string | null;
+    category?: string | null;
+    name?: string;
+    pending?: boolean;
+    showLabelAlways?: boolean;
+  }) {
+    const meta = resolveWaypointIcon(opts.icon, opts.category);
+    const wrap = document.createElement('div');
+    wrap.className = opts.kind === 'wpt' ? 'wpt-marker-wrap' : 'poi-marker-wrap';
+    if (opts.showLabelAlways) wrap.classList.add('show-label');
+
+    const badge = document.createElement('div');
+    badge.className = opts.kind === 'wpt' ? 'wpt-marker' : 'poi-marker';
+    if (opts.pending) badge.classList.add('pending-wpt-marker');
+    badge.style.background = meta.color;
+    badge.innerHTML = renderWaypointIconSvg(meta.id, opts.category, opts.kind === 'wpt' ? 14 : 12);
+    wrap.appendChild(badge);
+
+    const label = document.createElement('span');
+    label.className = opts.kind === 'wpt' ? 'wpt-label' : 'poi-label';
+    const cleanName = (opts.name ?? '').trim();
+    label.textContent = cleanName;
+    label.style.display = cleanName ? '' : 'none';
+    wrap.appendChild(label);
+
+    wrap.title = `${cleanName || '(unnamed)'} (${meta.label})`;
+
+    const update = (iconId: string | null | undefined, nameText: string) => {
+      const m = resolveWaypointIcon(iconId, opts.category);
+      badge.style.background = m.color;
+      badge.innerHTML = renderWaypointIconSvg(m.id, null, opts.kind === 'wpt' ? 14 : 12);
+      const cn = nameText.trim();
+      label.textContent = cn;
+      label.style.display = cn ? '' : 'none';
+      wrap.title = `${cn || '(unnamed)'} (${m.label})`;
+    };
+
+    return { wrap, badge, label, update };
+  }
+
+  function openCreateWaypointPopup(lat: number, lon: number) {
+    if (!map) return;
+    closeActivePopup();
+
+    const initMeta = resolveWaypointIcon(newWptIcon);
+    const preview = buildLabeledMarkerEl({
+      kind: 'wpt',
+      icon: initMeta.id,
+      name: newWptName,
+      pending: true,
+      showLabelAlways: true,
+    });
+    pendingWptMarker = new maplibregl.Marker({ element: preview.wrap })
+      .setLngLat([lon, lat])
+      .addTo(map);
+
+    const wrap = document.createElement('div');
+    const popup = new maplibregl.Popup({
+      closeButton: true,
+      closeOnClick: false,
+      maxWidth: '280px',
+      offset: 18,
+    })
+      .setLngLat([lon, lat])
+      .setDOMContent(wrap)
+      .addTo(map);
+
+    let disposed = false;
+    const comp = mount(WaypointEditorPopup, {
+      target: wrap,
+      props: {
+        mode: 'create',
+        initialLat: lat,
+        initialLon: lon,
+        initialName: newWptName,
+        initialDesc: newWptDesc,
+        initialIcon: initMeta.id,
+        targetLabel,
+        onPreviewChange: (pLat, pLon, pIcon, pName) => {
+          preview.update(pIcon, pName);
+          pendingWptMarker?.setLngLat([pLon, pLat]);
+          popup.setLngLat([pLon, pLat]);
+        },
+        onSave: (data) => {
+          closeActivePopup();
+          onCreateWaypoint(data);
+        },
+        onCancel: () => {
+          closeActivePopup();
+        },
+      },
+    });
+
+    const cleanup = () => {
+      if (disposed) return;
+      disposed = true;
+      void unmount(comp);
+      pendingWptMarker?.remove();
+      pendingWptMarker = null;
+    };
+    activePopup = popup;
+    activePopupCleanup = cleanup;
+    popup.on('close', () => {
+      if (activePopup === popup) {
+        activePopup = null;
+        activePopupCleanup = null;
+      }
+      cleanup();
+    });
   }
 
   // Sync active trip/track waypoints
@@ -824,86 +977,90 @@
     wptMarkers = [];
 
     for (const w of activeWaypoints) {
-      const meta = categoryMeta(w.category);
-      const el = document.createElement('div');
-      el.className = 'wpt-marker';
-      el.style.background = meta.color;
-      el.textContent = meta.glyph;
-      el.title = `${w.name || '(unnamed)'} (${meta.label})`;
+      const meta = resolveWaypointIcon(w.icon, w.category);
+      const markerDom = buildLabeledMarkerEl({
+        kind: 'wpt',
+        icon: meta.id,
+        category: w.category,
+        name: w.name || '',
+        showLabelAlways: true,
+      });
 
-      el.onclick = (ev) => {
+      const mk = new maplibregl.Marker({ element: markerDom.wrap })
+        .setLngLat([w.lon, w.lat])
+        .addTo(map);
+
+      markerDom.wrap.onclick = (ev) => {
         ev.stopPropagation();
         if (!map) return;
-        activePopup?.remove();
+        closeActivePopup();
+
+        let saved = false;
         const wrap = document.createElement('div');
-        wrap.style.display = 'flex';
-        wrap.style.flexDirection = 'column';
-        wrap.style.gap = '6px';
-
-        const header = document.createElement('div');
-        header.style.fontSize = '11px';
-        header.style.color = '#94a3b8';
-        header.textContent = w.has_ele ? `Edit Waypoint · ${formatEle(w.ele)}` : 'Edit Waypoint';
-        wrap.appendChild(header);
-
-        const nameInput = document.createElement('input');
-        nameInput.type = 'text';
-        nameInput.placeholder = 'Waypoint name';
-        nameInput.value = w.name || '';
-        wrap.appendChild(nameInput);
-
-        const catSel = document.createElement('select');
-        for (const c of WAYPOINT_CATEGORIES) {
-          const opt = document.createElement('option');
-          opt.value = c.id;
-          opt.textContent = `${c.glyph} ${c.label}`;
-          if (c.id === w.category) opt.selected = true;
-          catSel.appendChild(opt);
-        }
-        wrap.appendChild(catSel);
-
-        const descInput = document.createElement('input');
-        descInput.type = 'text';
-        descInput.placeholder = 'Optional note';
-        descInput.value = w.desc || '';
-        wrap.appendChild(descInput);
-
-        const btnRow = document.createElement('div');
-        btnRow.style.display = 'flex';
-        btnRow.style.gap = '6px';
-
-        const saveBtn = document.createElement('button');
-        saveBtn.className = 'primary';
-        saveBtn.style.flex = '1';
-        saveBtn.textContent = 'Save';
-        saveBtn.onclick = () => {
-          activePopup?.remove();
-          onUpdateWaypoint(w, {
-            name: nameInput.value.trim(),
-            desc: descInput.value.trim(),
-            category: catSel.value as WaypointCategory,
-          });
-        };
-
-        const delBtn = document.createElement('button');
-        delBtn.className = 'danger';
-        delBtn.textContent = 'Remove';
-        delBtn.onclick = () => {
-          activePopup?.remove();
-          onDeleteWaypoint(w);
-        };
-
-        btnRow.appendChild(saveBtn);
-        btnRow.appendChild(delBtn);
-        wrap.appendChild(btnRow);
-
-        activePopup = new maplibregl.Popup({ closeButton: true, maxWidth: '260px' })
+        const popup = new maplibregl.Popup({
+          closeButton: true,
+          closeOnClick: true,
+          maxWidth: '280px',
+          offset: 18,
+        })
           .setLngLat([w.lon, w.lat])
           .setDOMContent(wrap)
           .addTo(map);
+
+        let disposed = false;
+        const comp = mount(WaypointEditorPopup, {
+          target: wrap,
+          props: {
+            mode: 'edit',
+            initialLat: w.lat,
+            initialLon: w.lon,
+            initialEle: w.ele,
+            initialHasEle: w.has_ele,
+            initialName: w.name || '',
+            initialDesc: w.desc || '',
+            initialIcon: meta.id,
+            excludeWptId: w.id && w.id > 0 ? w.id : 0,
+            onPreviewChange: (pLat, pLon, pIcon, pName) => {
+              markerDom.update(pIcon, pName);
+              mk.setLngLat([pLon, pLat]);
+              popup.setLngLat([pLon, pLat]);
+            },
+            onSave: (data) => {
+              saved = true;
+              closeActivePopup();
+              onUpdateWaypoint(w, data);
+            },
+            onDelete: () => {
+              saved = true;
+              closeActivePopup();
+              onDeleteWaypoint(w);
+            },
+            onCancel: () => {
+              closeActivePopup();
+            },
+          },
+        });
+
+        const cleanup = () => {
+          if (disposed) return;
+          disposed = true;
+          void unmount(comp);
+          if (!saved) {
+            markerDom.update(meta.id, w.name || '');
+            mk.setLngLat([w.lon, w.lat]);
+          }
+        };
+        activePopup = popup;
+        activePopupCleanup = cleanup;
+        popup.on('close', () => {
+          if (activePopup === popup) {
+            activePopup = null;
+            activePopupCleanup = null;
+          }
+          cleanup();
+        });
       };
 
-      const mk = new maplibregl.Marker({ element: el }).setLngLat([w.lon, w.lat]).addTo(map);
       wptMarkers.push(mk);
     }
   });
@@ -915,18 +1072,22 @@
     poiMarkers = [];
 
     const showPOIs = pois.slice(0, 300);
+    const showAllLabels = map.getZoom() >= 12.5 || showPOIs.length <= 35;
     for (const p of showPOIs) {
-      const meta = categoryMeta(p.category);
-      const el = document.createElement('div');
-      el.className = 'poi-marker';
-      el.style.background = meta.color;
-      el.textContent = meta.glyph;
-      el.title = `${p.name} (${p.source === 'osm' ? 'OSM' : 'Archived'})`;
+      const meta = resolveWaypointIcon(p.icon, p.category);
+      const markerDom = buildLabeledMarkerEl({
+        kind: 'poi',
+        icon: meta.id,
+        category: p.category,
+        name: p.name,
+        showLabelAlways: showAllLabels,
+      });
+      markerDom.wrap.title = `${p.name} (${p.source === 'osm' ? 'OSM' : 'Archived'})`;
 
-      el.onclick = (ev) => {
+      markerDom.wrap.onclick = (ev) => {
         ev.stopPropagation();
         if (!map) return;
-        activePopup?.remove();
+        closeActivePopup();
         const wrap = document.createElement('div');
         wrap.innerHTML = `
           <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:3px">
@@ -934,7 +1095,7 @@
             <span class="chip">${p.source === 'osm' ? 'OSM' : 'Saved'}</span>
           </div>
           <div style="font-size:11px;color:#94a3b8;margin-bottom:5px">
-            ${escapeHtml(meta.label)}${p.has_ele && p.ele ? ` · ${formatEle(p.ele)}` : ''}
+            ${escapeHtml(p.poi_type || meta.label)}${p.has_ele && p.ele ? ` · ${formatEle(p.ele)}` : ''}
           </div>
           ${p.desc ? `<div style="font-size:11.5px;color:#cbd5e1;margin-bottom:8px">${escapeHtml(p.desc)}</div>` : ''}
         `;
@@ -946,7 +1107,7 @@
           ? `+ Import into ${targetLabel}`
           : 'Open a track/trip or Plan to import';
         btn.onclick = () => {
-          activePopup?.remove();
+          closeActivePopup();
           onImportPOI(p);
         };
         wrap.appendChild(btn);
@@ -957,8 +1118,18 @@
           .addTo(map);
       };
 
-      const mk = new maplibregl.Marker({ element: el }).setLngLat([p.lon, p.lat]).addTo(map);
+      const mk = new maplibregl.Marker({ element: markerDom.wrap })
+        .setLngLat([p.lon, p.lat])
+        .addTo(map);
       poiMarkers.push(mk);
+    }
+  });
+
+  // Toggle POI map labels smoothly on zoom changes without recreating DOM markers
+  $effect(() => {
+    const showAllLabels = currentZoom >= 12.5 || poiMarkers.length <= 35;
+    for (const m of poiMarkers) {
+      m.getElement().classList.toggle('show-label', showAllLabels);
     }
   });
 
@@ -969,21 +1140,20 @@
     searchMarker = null;
     if (!searchPlace) return;
 
-    const el = document.createElement('div');
-    el.style.width = '18px';
-    el.style.height = '18px';
-    el.style.borderRadius = '999px';
-    el.style.background = '#f43f5e';
-    el.style.border = '3px solid #fff';
-    el.style.boxShadow = '0 2px 10px rgba(0,0,0,0.6)';
-    el.style.cursor = 'pointer';
-    el.title = searchPlace.name;
-
     const p = searchPlace;
-    el.onclick = (ev) => {
+    const iconMeta = resolveWaypointIcon(p.type);
+    const markerDom = buildLabeledMarkerEl({
+      kind: 'wpt',
+      icon: iconMeta.id,
+      name: p.name,
+      showLabelAlways: true,
+    });
+    markerDom.badge.style.background = '#f43f5e';
+
+    markerDom.wrap.onclick = (ev) => {
       ev.stopPropagation();
       if (!map) return;
-      activePopup?.remove();
+      closeActivePopup();
       const wrap = document.createElement('div');
       wrap.innerHTML = `
         <div style="font-weight:700;margin-bottom:2px">${escapeHtml(p.name)}</div>
@@ -995,12 +1165,13 @@
         btn.style.width = '100%';
         btn.textContent = `+ Add to ${targetLabel}`;
         btn.onclick = () => {
-          activePopup?.remove();
+          closeActivePopup();
           onImportPOI({
             id: `search-${p.lat}-${p.lon}`,
             name: p.name,
             desc: p.label,
-            category: p.type === 'peak' || p.type === 'saddle' ? 'peak' : 'note',
+            category: iconMeta.category,
+            icon: iconMeta.id,
             lat: p.lat,
             lon: p.lon,
             source: 'osm',
@@ -1014,14 +1185,14 @@
         .addTo(map);
     };
 
-    searchMarker = new maplibregl.Marker({ element: el })
+    searchMarker = new maplibregl.Marker({ element: markerDom.wrap })
       .setLngLat([searchPlace.lon, searchPlace.lat])
       .addTo(map);
   });
 
   onDestroy(() => {
     if (bboxTimer) clearTimeout(bboxTimer);
-    activePopup?.remove();
+    closeActivePopup();
     hoverMarker?.remove();
     searchMarker?.remove();
     for (const m of [...nodeMarkers, ...wptMarkers, ...poiMarkers, ...splitMarkers]) m.remove();

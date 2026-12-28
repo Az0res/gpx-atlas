@@ -2,7 +2,6 @@
   import {
     ACTIVITY_OPTIONS,
     DAY_PALETTE,
-    WAYPOINT_CATEGORIES,
     computeSegmentStats,
     formatDist,
     formatEle,
@@ -10,6 +9,7 @@
     type DetailPoint,
     type Waypoint,
   } from '../types';
+  import { resolveWaypointIcon } from '../waypointIcons';
 
   interface Props {
     title: string;
@@ -73,7 +73,7 @@
   let alsoSaveShare = $state(false);
   let hoveredWpt = $state<{
     name: string;
-    glyph: string;
+    svgInner: string;
     color: string;
     cumDistM: number;
     ele: number;
@@ -364,7 +364,7 @@
       cumDistM: number;
       ele: number;
       color: string;
-      glyph: string;
+      svgInner: string;
     }[] = [];
 
     for (const w of waypoints) {
@@ -390,9 +390,7 @@
         }
       }
       if (bestIdx < 0 || bestD > 2500) continue;
-      const meta =
-        WAYPOINT_CATEGORIES.find((c) => c.id === w.category) ??
-        WAYPOINT_CATEGORIES[WAYPOINT_CATEGORIES.length - 1];
+      const meta = resolveWaypointIcon(w.icon, w.category);
       const pt = points[bestIdx];
       raw.push({
         w,
@@ -401,7 +399,7 @@
         cumDistM: pt.cum_dist_m,
         ele: pt.has_ele ? pt.ele : w.has_ele ? w.ele : eleBounds.min,
         color: meta.color,
-        glyph: meta.glyph,
+        svgInner: meta.svgInner,
       });
     }
 
@@ -437,7 +435,22 @@
 
         {#if hoveredWpt}
           <span class="wpt-pill small" style="border-color:{hoveredWpt.color}">
-            {hoveredWpt.glyph} <strong>{hoveredWpt.name}</strong> @ {formatDist(hoveredWpt.cumDistM)}
+            <span class="wpt-mini-badge" style="background:{hoveredWpt.color}">
+              <svg
+                width="10"
+                height="10"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2.2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                {@html hoveredWpt.svgInner}
+              </svg>
+            </span>
+            <strong>{hoveredWpt.name}</strong> @ {formatDist(hoveredWpt.cumDistM)}
             ({formatEle(hoveredWpt.ele)}) · leg {formatDist(hoveredWpt.legDistM)} / +{formatEle(
               hoveredWpt.legAscentM,
             )}
@@ -607,14 +620,7 @@
           {/each}
 
           <!-- Drag-selection overlay -->
-          {#if hoveredWpt}
-          <span class="wpt-pill small" style="border-color:{hoveredWpt.color}">
-            {hoveredWpt.glyph} <strong>{hoveredWpt.name}</strong> @ {formatDist(hoveredWpt.cumDistM)}
-            ({formatEle(hoveredWpt.ele)}) · leg {formatDist(hoveredWpt.legDistM)} / +{formatEle(
-              hoveredWpt.legAscentM,
-            )}
-          </span>
-        {:else if selectionStats}
+          {#if selectionStats}
             {@const sx1 = xForDist(points[selectionStats.lo].cum_dist_m)}
             {@const sx2 = xForDist(points[selectionStats.hi].cum_dist_m)}
             <rect
@@ -650,6 +656,7 @@
           {#each projectedWaypoints as pw}
             {@const wx = xForDist(pw.cumDistM)}
             {@const wy = yForEle(pw.ele)}
+            {@const cy = Math.max(PAD_T + 9, wy - 9)}
             <g
               class="wpt-pin-g"
               role="button"
@@ -681,17 +688,21 @@
                 stroke-dasharray="2,2"
                 opacity="0.85"
               />
-              <circle cx={wx} cy={Math.max(PAD_T + 8, wy - 8)} r="8.5" fill={pw.color} stroke="#fff" stroke-width="1.5" />
-              <text
-                x={wx}
-                y={Math.max(PAD_T + 11.5, wy - 4.5)}
-                text-anchor="middle"
-                fill="#fff"
-                font-size="9"
-                font-weight="700"
+              <circle cx={wx} cy={cy} r="9" fill={pw.color} stroke="#fff" stroke-width="1.5" />
+              <svg
+                x={wx - 5.5}
+                y={cy - 5.5}
+                width="11"
+                height="11"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="#fff"
+                stroke-width="2.2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
               >
-                {pw.glyph}
-              </text>
+                {@html pw.svgInner}
+              </svg>
             </g>
           {/each}
 
@@ -787,6 +798,17 @@
     border-radius: 6px;
     padding: 2px 7px;
     color: #f8fafc;
+  }
+
+  .wpt-mini-badge {
+    width: 16px;
+    height: 16px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: #fff;
+    flex-shrink: 0;
   }
 
   .wpt-pin-g {

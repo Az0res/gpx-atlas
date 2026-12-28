@@ -92,6 +92,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/waypoints/{id}", s.handleDeleteWaypoint)
 
 	mux.HandleFunc("GET /api/pois", s.handleQueryPOIs)
+	mux.HandleFunc("GET /api/pois/nearby", s.handleNearbyPOIs)
 	mux.HandleFunc("GET /api/geocode", s.handleGeocode)
 
 	mux.HandleFunc("POST /api/route/segment", s.handleRouteSegment)
@@ -1311,6 +1312,7 @@ func (s *Server) handleCreateWaypoint(w http.ResponseWriter, r *http.Request) {
 		Name     string  `json:"name"`
 		Desc     string  `json:"desc"`
 		Category string  `json:"category"`
+		Icon     string  `json:"icon"`
 		Lat      float64 `json:"lat"`
 		Lon      float64 `json:"lon"`
 		Ele      float64 `json:"ele"`
@@ -1324,7 +1326,8 @@ func (s *Server) handleCreateWaypoint(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.Name) == "" {
 		req.Name = "Waypoint"
 	}
-	req.Category = gpxio.NormalizeCategory(req.Category, "")
+	icon := gpxio.NormalizeIcon(req.Icon, req.Category)
+	cat := gpxio.CategoryForIcon(icon)
 	if req.Source == "" {
 		req.Source = "user"
 	}
@@ -1369,7 +1372,8 @@ func (s *Server) handleCreateWaypoint(w http.ResponseWriter, r *http.Request) {
 		TripID:   targetTripID,
 		Name:     strings.TrimSpace(req.Name),
 		Desc:     strings.TrimSpace(req.Desc),
-		Category: req.Category,
+		Category: cat,
+		Icon:     icon,
 		Lat:      req.Lat,
 		Lon:      req.Lon,
 		Ele:      req.Ele,
@@ -1401,9 +1405,14 @@ func (s *Server) handleUpdateWaypoint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name     *string `json:"name"`
-		Desc     *string `json:"desc"`
-		Category *string `json:"category"`
+		Name     *string  `json:"name"`
+		Desc     *string  `json:"desc"`
+		Category *string  `json:"category"`
+		Icon     *string  `json:"icon"`
+		Lat      *float64 `json:"lat"`
+		Lon      *float64 `json:"lon"`
+		Ele      *float64 `json:"ele"`
+		HasEle   *bool    `json:"has_ele"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -1418,11 +1427,38 @@ func (s *Server) handleUpdateWaypoint(w http.ResponseWriter, r *http.Request) {
 		desc = strings.TrimSpace(*req.Desc)
 	}
 	cat := existing.Category
-	if req.Category != nil {
+	icon := gpxio.NormalizeIcon(existing.Icon, existing.Category)
+	if req.Icon != nil && strings.TrimSpace(*req.Icon) != "" {
+		icon = gpxio.NormalizeIcon(*req.Icon, cat)
+		cat = gpxio.CategoryForIcon(icon)
+	} else if req.Category != nil {
 		cat = gpxio.NormalizeCategory(*req.Category, "")
+		icon = gpxio.DefaultIconForCategory(cat)
 	}
 
-	updated, err := s.store.UpdateWaypoint(id, name, desc, cat)
+	lat, lon := existing.Lat, existing.Lon
+	ele, hasEle := existing.Ele, existing.HasEle
+	coordsChanged := false
+	if req.Lat != nil && req.Lon != nil && (*req.Lat >= -90 && *req.Lat <= 90) && (*req.Lon >= -180 && *req.Lon <= 180) {
+		if math.Abs(*req.Lat-lat) > 1e-7 || math.Abs(*req.Lon-lon) > 1e-7 {
+			lat, lon = *req.Lat, *req.Lon
+			coordsChanged = true
+		}
+	}
+	if req.HasEle != nil {
+		hasEle = *req.HasEle
+		if req.Ele != nil {
+			ele = *req.Ele
+		}
+	} else if coordsChanged {
+		sampled := s.tiles.SampleElevations([]geo.Point{{Lat: lat, Lon: lon}}, false)
+		if len(sampled) == 1 && sampled[0].HasEle {
+			ele = sampled[0].Ele
+			hasEle = true
+		}
+	}
+
+	updated, err := s.store.UpdateWaypoint(id, name, desc, cat, icon, lat, lon, ele, hasEle)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1466,6 +1502,7 @@ func (s *Server) syncTrackWaypointsToGPX(trackID int64) error {
 	}
 	doc.Waypoints = make([]gpxio.Waypoint, 0, len(dbWpts))
 	for _, w := range dbWpts {
+		icon := gpxio.NormalizeIcon(w.Icon, w.Category)
 		doc.Waypoints = append(doc.Waypoints, gpxio.Waypoint{
 			Lat:      w.Lat,
 			Lon:      w.Lon,
@@ -1473,7 +1510,8 @@ func (s *Server) syncTrackWaypointsToGPX(trackID int64) error {
 			HasEle:   w.HasEle,
 			Name:     w.Name,
 			Desc:     w.Desc,
-			Category: w.Category,
+			Category: gpxio.CategoryForIcon(icon),
+			Icon:     icon,
 		})
 	}
 	return gpxio.WriteFile(abs, doc)
@@ -1498,6 +1536,47 @@ func (s *Server) handleQueryPOIs(w http.ResponseWriter, r *http.Request) {
 	includeArchive := q.Get("include_archive") != "0"
 
 	items, notice, err := s.pois.Query(cats, minLon, maxLon, minLat, maxLat, includeOSM, includeArchive)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if items == nil {
+		items = []pois.POI{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pois":   items,
+		"notice": notice,
+	})
+}
+
+func (s *Server) handleNearbyPOIs(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	lat, err1 := strconv.ParseFloat(strings.TrimSpace(q.Get("lat")), 64)
+	lon, err2 := strconv.ParseFloat(strings.TrimSpace(q.Get("lon")), 64)
+	if err1 != nil || err2 != nil || math.IsNaN(lat) || math.IsNaN(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180 {
+		writeErr(w, http.StatusBadRequest, "valid lat and lon query params are required")
+		return
+	}
+	radius := 500.0
+	if raw := strings.TrimSpace(q.Get("radius")); raw != "" {
+		if v, err := strconv.ParseFloat(raw, 64); err == nil && v > 0 {
+			radius = v
+		}
+	}
+	limit := 3
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			limit = v
+		}
+	}
+	var excludeWptID int64
+	if raw := strings.TrimSpace(q.Get("exclude_wpt_id")); raw != "" {
+		if v, err := strconv.ParseInt(raw, 10, 64); err == nil && v > 0 {
+			excludeWptID = v
+		}
+	}
+
+	items, notice, err := s.pois.QueryNearby(lat, lon, radius, limit, excludeWptID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

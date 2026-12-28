@@ -15,34 +15,42 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/Az0res/gpx-atlas/internal/config"
 	"github.com/Az0res/gpx-atlas/internal/db"
+	"github.com/Az0res/gpx-atlas/internal/geo"
+	"github.com/Az0res/gpx-atlas/internal/gpxio"
 )
 
 type POI struct {
-	ID       string  `json:"id"`
-	Name     string  `json:"name"`
-	Desc     string  `json:"desc,omitempty"`
-	Category string  `json:"category"`
-	Lat      float64 `json:"lat"`
-	Lon      float64 `json:"lon"`
-	Ele      float64 `json:"ele,omitempty"`
-	HasEle   bool    `json:"has_ele,omitempty"`
-	Source   string  `json:"source"` // "osm" | "archive"
+	ID        string  `json:"id"`
+	Name      string  `json:"name"`
+	Desc      string  `json:"desc,omitempty"`
+	Category  string  `json:"category"`
+	Icon      string  `json:"icon"`
+	POIType   string  `json:"poi_type,omitempty"`
+	Lat       float64 `json:"lat"`
+	Lon       float64 `json:"lon"`
+	Ele       float64 `json:"ele,omitempty"`
+	HasEle    bool    `json:"has_ele,omitempty"`
+	Source    string  `json:"source"` // "osm" | "archive"
+	DistanceM float64 `json:"distance_m,omitempty"`
 }
 
 type Service struct {
-	cfg    *config.Config
-	store  *db.Store
-	client *http.Client
+	cfg          *config.Config
+	store        *db.Store
+	client       *http.Client
+	nearbyClient *http.Client
 }
 
 func New(cfg *config.Config, store *db.Store) *Service {
 	return &Service{
-		cfg:    cfg,
-		store:  store,
-		client: &http.Client{Timeout: 25 * time.Second},
+		cfg:          cfg,
+		store:        store,
+		client:       &http.Client{Timeout: 25 * time.Second},
+		nearbyClient: &http.Client{Timeout: 10 * time.Second},
 	}
 }
 
@@ -51,8 +59,8 @@ var categoryFilters = map[string][]string{
 	"camp":    {`["tourism"="camp_site"]`, `["tourism"="camp_pitch"]`},
 	"hut":     {`["tourism"="alpine_hut"]`, `["tourism"="wilderness_hut"]`, `["amenity"="shelter"]`, `["tourism"="chalet"]`},
 	"food":    {`["shop"="supermarket"]`, `["shop"="bakery"]`, `["shop"="convenience"]`, `["amenity"="restaurant"]`, `["amenity"="cafe"]`},
-	"peak":    {`["natural"="peak"]`, `["natural"="saddle"]`, `["mountain_pass"="yes"]`},
-	"parking": {`["amenity"="parking"]`, `["railway"="station"]`, `["railway"="halt"]`},
+	"peak":    {`["natural"="peak"]`, `["natural"="saddle"]`, `["mountain_pass"="yes"]`, `["tourism"="viewpoint"]`},
+	"parking": {`["amenity"="parking"]`, `["railway"="station"]`, `["railway"="halt"]`, `["highway"="bus_stop"]`},
 	"bike":    {`["shop"="bicycle"]`, `["amenity"="bicycle_repair_station"]`},
 }
 
@@ -64,11 +72,14 @@ func (s *Service) Query(categories []string, minLon, maxLon, minLat, maxLat floa
 		wpts, err := s.store.ListWaypoints(categories, nil, nil, true, minLon, maxLon, minLat, maxLat)
 		if err == nil {
 			for _, w := range wpts {
+				icon := gpxio.NormalizeIcon(w.Icon, w.Category)
 				out = append(out, POI{
 					ID:       fmt.Sprintf("wpt-%d", w.ID),
 					Name:     w.Name,
 					Desc:     w.Desc,
-					Category: w.Category,
+					Category: gpxio.CategoryForIcon(icon),
+					Icon:     icon,
+					POIType:  "Saved Waypoint",
 					Lat:      w.Lat,
 					Lon:      w.Lon,
 					Ele:      w.Ele,
@@ -96,6 +107,367 @@ func (s *Service) Query(categories []string, minLon, maxLon, minLat, maxLat floa
 	return out, notice, nil
 }
 
+type cachedNearbyPOI struct {
+	POI
+	HasExplicitName bool `json:"has_explicit_name,omitempty"`
+}
+
+// QueryNearby finds the closest POIs (OSM + saved archive waypoints) within radiusM meters of (lat, lon).
+func (s *Service) QueryNearby(lat, lon, radiusM float64, limit int, excludeWptID int64) ([]POI, string, error) {
+	if radiusM <= 0 {
+		radiusM = 500
+	}
+	if radiusM < 50 {
+		radiusM = 50
+	} else if radiusM > 1000 {
+		radiusM = 1000
+	}
+	if limit <= 0 {
+		limit = 3
+	} else if limit > 10 {
+		limit = 10
+	}
+
+	var candidates []cachedNearbyPOI
+	var notice string
+
+	// 1. Saved archive waypoints within radiusM
+	dLat := radiusM / 111000.0
+	cosLat := math.Cos(lat * math.Pi / 180.0)
+	if cosLat < 0.15 {
+		cosLat = 0.15
+	}
+	dLon := radiusM / (111000.0 * cosLat)
+	if wpts, err := s.store.ListWaypoints(nil, nil, nil, true, lon-dLon, lon+dLon, lat-dLat, lat+dLat); err == nil {
+		for _, w := range wpts {
+			if excludeWptID > 0 && w.ID == excludeWptID {
+				continue
+			}
+			cleanName := strings.TrimSpace(w.Name)
+			if cleanName == "" || strings.EqualFold(cleanName, "(unnamed)") {
+				continue
+			}
+			dist := geo.HaversineM(lat, lon, w.Lat, w.Lon)
+			if dist > radiusM {
+				continue
+			}
+			icon := gpxio.NormalizeIcon(w.Icon, w.Category)
+			candidates = append(candidates, cachedNearbyPOI{
+				POI: POI{
+					ID:        fmt.Sprintf("wpt-%d", w.ID),
+					Name:      cleanName,
+					Desc:      w.Desc,
+					Category:  gpxio.CategoryForIcon(icon),
+					Icon:      icon,
+					POIType:   "Saved Waypoint",
+					Lat:       w.Lat,
+					Lon:       w.Lon,
+					Ele:       w.Ele,
+					HasEle:    w.HasEle,
+					Source:    "archive",
+					DistanceM: dist,
+				},
+				HasExplicitName: true,
+			})
+		}
+	}
+
+	// 2. Nearby OpenStreetMap POIs via cached Overpass `around` query (with Photon reverse fallback)
+	osmItems, err := s.queryOverpassNearbyCached(lat, lon, radiusM)
+	if err != nil {
+		if photonItems, pErr := s.queryPhotonNearby(lat, lon, radiusM); pErr == nil && len(photonItems) > 0 {
+			osmItems = photonItems
+		} else {
+			notice = "OSM POI lookup unavailable"
+		}
+	}
+	for _, item := range osmItems {
+		dist := geo.HaversineM(lat, lon, item.Lat, item.Lon)
+		if dist > radiusM {
+			continue
+		}
+		item.DistanceM = dist
+		item.Icon = gpxio.NormalizeIcon(item.Icon, item.Category)
+		item.Category = gpxio.CategoryForIcon(item.Icon)
+		candidates = append(candidates, item)
+	}
+
+	if len(candidates) == 0 {
+		return []POI{}, notice, nil
+	}
+
+	// Strictly transitive proximity score: named POIs get a 15m preference over unnamed generic tags
+	score := func(c cachedNearbyPOI) float64 {
+		if c.HasExplicitName {
+			return c.DistanceM
+		}
+		return c.DistanceM + 15.0
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		si, sj := score(candidates[i]), score(candidates[j])
+		if si != sj {
+			return si < sj
+		}
+		if candidates[i].DistanceM != candidates[j].DistanceM {
+			return candidates[i].DistanceM < candidates[j].DistanceM
+		}
+		if candidates[i].HasEle != candidates[j].HasEle {
+			return candidates[i].HasEle
+		}
+		return candidates[i].Name < candidates[j].Name
+	})
+
+	// Deduplicate co-located nodes/ways representing the same POI
+	kept := make([]cachedNearbyPOI, 0, limit)
+	for _, cand := range candidates {
+		if isDuplicateNearby(kept, cand) {
+			continue
+		}
+		kept = append(kept, cand)
+		if len(kept) >= limit {
+			break
+		}
+	}
+
+	out := make([]POI, 0, len(kept))
+	for _, k := range kept {
+		p := k.POI
+		p.DistanceM = math.Round(p.DistanceM)
+		out = append(out, p)
+	}
+	return out, notice, nil
+}
+
+func isDuplicateNearby(kept []cachedNearbyPOI, cand cachedNearbyPOI) bool {
+	cName := strings.ToLower(strings.TrimSpace(cand.Name))
+	for _, k := range kept {
+		d := geo.HaversineM(k.Lat, k.Lon, cand.Lat, cand.Lon)
+		kName := strings.ToLower(strings.TrimSpace(k.Name))
+		if cName != "" && cName == kName && d <= 100 {
+			return true
+		}
+		if !cand.HasExplicitName && !k.HasExplicitName && cand.Icon == k.Icon && d <= 40 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) queryOverpassNearbyCached(lat, lon, radiusM float64) ([]cachedNearbyPOI, error) {
+	// Snap center to 0.001 deg (~110m) grid and fetch radiusM+140m for reliable 500m coverage + cache hits
+	sLat := math.Round(lat*1000.0) / 1000.0
+	sLon := math.Round(lon*1000.0) / 1000.0
+	fetchRadius := int(math.Ceil(math.Min(1200, radiusM+140)))
+
+	keyStr := fmt.Sprintf("nearby-v2|%d|%.3f,%.3f", fetchRadius, sLat, sLon)
+	h := sha1.Sum([]byte(keyStr))
+	cachePath := filepath.Join(s.cfg.CacheDir, "pois", "nearby_"+hex.EncodeToString(h[:])+".json")
+
+	if info, err := os.Stat(cachePath); err == nil && time.Since(info.ModTime()) < 7*24*time.Hour {
+		if raw, err := os.ReadFile(cachePath); err == nil {
+			var cached []cachedNearbyPOI
+			if json.Unmarshal(raw, &cached) == nil {
+				return cached, nil
+			}
+		}
+	}
+
+	around := fmt.Sprintf("around:%d,%.5f,%.5f", fetchRadius, sLat, sLon)
+	clauses := []string{
+		fmt.Sprintf(`nwr(%s)["tourism"];`, around),
+		fmt.Sprintf(`nwr(%s)["amenity"~"^(shelter|drinking_water|water_point|restaurant|cafe|fast_food|pub|biergarten|bar|parking|bus_station|ferry_terminal|bicycle_repair_station|bicycle_rental|bbq|place_of_worship|public_bath|fuel|marketplace)$"];`, around),
+		fmt.Sprintf(`nwr(%s)["natural"~"^(peak|saddle|spring|hot_spring|beach|cave_entrance|glacier|hill|volcano)$"];`, around),
+		fmt.Sprintf(`nwr(%s)["shop"~"^(supermarket|convenience|bakery|grocery|general|outdoor|bicycle|sports|farm|butcher|greengrocer|deli|coffee|pastry|kiosk|pharmacy|hardware)$"];`, around),
+		fmt.Sprintf(`nwr(%s)["railway"~"^(station|halt|tram_stop)$"];`, around),
+		fmt.Sprintf(`nwr(%s)["highway"~"^(bus_stop|trailhead)$"];`, around),
+		fmt.Sprintf(`nwr(%s)["waterway"="waterfall"];`, around),
+		fmt.Sprintf(`nwr(%s)["mountain_pass"="yes"];`, around),
+		fmt.Sprintf(`nwr(%s)["leisure"~"^(firepit|swimming_area|sauna|picnic_table)$"];`, around),
+		fmt.Sprintf(`nwr(%s)["historic"]["name"];`, around),
+		fmt.Sprintf(`nwr(%s)["man_made"~"^(water_tap|water_well|lighthouse|tower|bridge)$"];`, around),
+		fmt.Sprintf(`nwr(%s)["aerialway"="station"];`, around),
+		fmt.Sprintf(`nwr(%s)["place"~"^(hamlet|village|town|locality|isolated_dwelling|island)$"]["name"];`, around),
+	}
+
+	query := fmt.Sprintf("[out:json][timeout:10];(%s);out center tags 250;", strings.Join(clauses, ""))
+	form := url.Values{}
+	form.Set("data", query)
+
+	req, err := http.NewRequest("POST", s.cfg.OverpassURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("User-Agent", s.cfg.UserAgent)
+
+	resp, err := s.nearbyClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("status %d", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+
+	var ov overpassResponse
+	if err := json.Unmarshal(raw, &ov); err != nil {
+		return nil, err
+	}
+
+	out := make([]cachedNearbyPOI, 0, len(ov.Elements))
+	for _, el := range ov.Elements {
+		eLat, eLon := el.Lat, el.Lon
+		if el.Center != nil {
+			eLat, eLon = el.Center.Lat, el.Center.Lon
+		}
+		if eLat == 0 && eLon == 0 {
+			continue
+		}
+		if !shouldKeepNearbyOSM(el.Tags) {
+			continue
+		}
+		icon := classifyOSMIcon(el.Tags)
+		cat := gpxio.CategoryForIcon(icon)
+		rawName := strings.TrimSpace(el.Tags["name"])
+		hasExplicit := rawName != ""
+		name := rawName
+		if !hasExplicit {
+			name = defaultOSMName(el.Tags, icon)
+		}
+		p := POI{
+			ID:       fmt.Sprintf("osm-%s-%d", el.Type, el.ID),
+			Name:     name,
+			Desc:     buildOSMDesc(el.Tags),
+			Category: cat,
+			Icon:     icon,
+			POIType:  osmTypeLabel(el.Tags, icon),
+			Lat:      eLat,
+			Lon:      eLon,
+			Source:   "osm",
+		}
+		if ele, ok := parseOSMEle(el.Tags["ele"]); ok {
+			p.Ele = ele
+			p.HasEle = true
+		}
+		out = append(out, cachedNearbyPOI{
+			POI:             p,
+			HasExplicitName: hasExplicit,
+		})
+	}
+
+	if encoded, err := json.Marshal(out); err == nil {
+		_ = os.WriteFile(cachePath, encoded, 0o644)
+	}
+	return out, nil
+}
+
+func (s *Service) queryPhotonNearby(lat, lon, radiusM float64) ([]cachedNearbyPOI, error) {
+	base := strings.TrimSpace(s.cfg.PhotonURL)
+	if base == "" {
+		return nil, fmt.Errorf("photon disabled")
+	}
+	revURL := strings.TrimSuffix(base, "/")
+	if strings.HasSuffix(revURL, "/api") {
+		revURL = strings.TrimSuffix(revURL, "/api") + "/reverse"
+	} else if !strings.HasSuffix(revURL, "/reverse") {
+		revURL = revURL + "/reverse"
+	}
+
+	params := url.Values{}
+	params.Set("lat", strconv.FormatFloat(lat, 'f', 6, 64))
+	params.Set("lon", strconv.FormatFloat(lon, 'f', 6, 64))
+	params.Set("limit", "8")
+	params.Set("radius", strconv.FormatFloat(radiusM/1000.0, 'f', 3, 64))
+
+	req, err := http.NewRequest("GET", revURL+"?"+params.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", s.cfg.UserAgent)
+
+	resp, err := s.nearbyClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("photon status %d", resp.StatusCode)
+	}
+
+	var ph struct {
+		Features []struct {
+			Geometry struct {
+				Coordinates [2]float64 `json:"coordinates"`
+			} `json:"geometry"`
+			Properties struct {
+				Name     string `json:"name"`
+				OSMKey   string `json:"osm_key"`
+				OSMValue string `json:"osm_value"`
+				OSMID    int64  `json:"osm_id"`
+				OSMType  string `json:"osm_type"`
+			} `json:"properties"`
+		} `json:"features"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&ph); err != nil {
+		return nil, err
+	}
+
+	var out []cachedNearbyPOI
+	for _, f := range ph.Features {
+		name := strings.TrimSpace(f.Properties.Name)
+		if name == "" {
+			continue
+		}
+		// Skip raw roads/house numbers from reverse geocode
+		if f.Properties.OSMKey == "highway" && f.Properties.OSMValue != "bus_stop" && f.Properties.OSMValue != "trailhead" {
+			continue
+		}
+		if f.Properties.OSMKey == "building" || f.Properties.OSMKey == "boundary" {
+			continue
+		}
+		tags := map[string]string{
+			"name": name,
+		}
+		if f.Properties.OSMKey != "" && f.Properties.OSMValue != "" {
+			tags[f.Properties.OSMKey] = f.Properties.OSMValue
+		}
+		icon := classifyOSMIcon(tags)
+		cat := gpxio.CategoryForIcon(icon)
+		out = append(out, cachedNearbyPOI{
+			POI: POI{
+				ID:       fmt.Sprintf("photon-%s-%d", f.Properties.OSMType, f.Properties.OSMID),
+				Name:     name,
+				Category: cat,
+				Icon:     icon,
+				POIType:  osmTypeLabel(tags, icon),
+				Lon:      f.Geometry.Coordinates[0],
+				Lat:      f.Geometry.Coordinates[1],
+				Source:   "osm",
+			},
+			HasExplicitName: true,
+		})
+	}
+	return out, nil
+}
+
+type overpassResponse struct {
+	Elements []struct {
+		Type   string            `json:"type"`
+		ID     int64             `json:"id"`
+		Lat    float64           `json:"lat"`
+		Lon    float64           `json:"lon"`
+		Center *struct {
+			Lat float64 `json:"lat"`
+			Lon float64 `json:"lon"`
+		} `json:"center"`
+		Tags map[string]string `json:"tags"`
+	} `json:"elements"`
+}
+
 func (s *Service) queryOverpassCached(categories []string, minLon, maxLon, minLat, maxLat float64) ([]POI, error) {
 	// Snap bbox outward to 0.05 deg grid (~5km) for high cache hit rate while panning
 	snapFloor := func(v float64) float64 { return math.Floor(v*20.0) / 20.0 }
@@ -106,7 +478,7 @@ func (s *Service) queryOverpassCached(categories []string, minLon, maxLon, minLa
 	sortedCats := append([]string(nil), categories...)
 	sort.Strings(sortedCats)
 
-	keyStr := fmt.Sprintf("%s|%.2f,%.2f,%.2f,%.2f", strings.Join(sortedCats, ","), sMinLat, sMinLon, sMaxLat, sMaxLon)
+	keyStr := fmt.Sprintf("v2|%s|%.2f,%.2f,%.2f,%.2f", strings.Join(sortedCats, ","), sMinLat, sMinLon, sMaxLat, sMaxLon)
 	h := sha1.Sum([]byte(keyStr))
 	cachePath := filepath.Join(s.cfg.CacheDir, "pois", hex.EncodeToString(h[:])+".json")
 
@@ -114,6 +486,10 @@ func (s *Service) queryOverpassCached(categories []string, minLon, maxLon, minLa
 		if raw, err := os.ReadFile(cachePath); err == nil {
 			var cached []POI
 			if json.Unmarshal(raw, &cached) == nil {
+				for i := range cached {
+					cached[i].Icon = gpxio.NormalizeIcon(cached[i].Icon, cached[i].Category)
+					cached[i].Category = gpxio.CategoryForIcon(cached[i].Icon)
+				}
 				return filterBBox(cached, minLon, maxLon, minLat, maxLat), nil
 			}
 		}
@@ -154,19 +530,7 @@ func (s *Service) queryOverpassCached(categories []string, minLon, maxLon, minLa
 		return nil, err
 	}
 
-	var ov struct {
-		Elements []struct {
-			Type   string            `json:"type"`
-			ID     int64             `json:"id"`
-			Lat    float64           `json:"lat"`
-			Lon    float64           `json:"lon"`
-			Center *struct {
-				Lat float64 `json:"lat"`
-				Lon float64 `json:"lon"`
-			} `json:"center"`
-			Tags map[string]string `json:"tags"`
-		} `json:"elements"`
-	}
+	var ov overpassResponse
 	if err := json.Unmarshal(raw, &ov); err != nil {
 		return nil, err
 	}
@@ -180,10 +544,11 @@ func (s *Service) queryOverpassCached(categories []string, minLon, maxLon, minLa
 		if lat == 0 && lon == 0 {
 			continue
 		}
-		cat := classifyOSMTags(el.Tags)
-		name := el.Tags["name"]
+		icon := classifyOSMIcon(el.Tags)
+		cat := gpxio.CategoryForIcon(icon)
+		name := strings.TrimSpace(el.Tags["name"])
 		if name == "" {
-			name = defaultOSMName(el.Tags, cat)
+			name = defaultOSMName(el.Tags, icon)
 		}
 		desc := buildOSMDesc(el.Tags)
 		p := POI{
@@ -191,16 +556,15 @@ func (s *Service) queryOverpassCached(categories []string, minLon, maxLon, minLa
 			Name:     name,
 			Desc:     desc,
 			Category: cat,
+			Icon:     icon,
+			POIType:  osmTypeLabel(el.Tags, icon),
 			Lat:      lat,
 			Lon:      lon,
 			Source:   "osm",
 		}
-		if eleStr := el.Tags["ele"]; eleStr != "" {
-			clean := strings.TrimSpace(strings.TrimSuffix(eleStr, "m"))
-			if v, err := strconv.ParseFloat(clean, 64); err == nil {
-				p.Ele = v
-				p.HasEle = true
-			}
+		if ele, ok := parseOSMEle(el.Tags["ele"]); ok {
+			p.Ele = ele
+			p.HasEle = true
 		}
 		pois = append(pois, p)
 	}
@@ -221,34 +585,139 @@ func filterBBox(pois []POI, minLon, maxLon, minLat, maxLat float64) []POI {
 	return out
 }
 
-func classifyOSMTags(tags map[string]string) string {
+func shouldKeepNearbyOSM(tags map[string]string) bool {
+	if len(tags) == 0 {
+		return false
+	}
+	if tags["access"] == "private" || tags["access"] == "no" {
+		return false
+	}
+	hasName := strings.TrimSpace(tags["name"]) != ""
+	if tags["tourism"] == "information" && !hasName && tags["information"] != "office" {
+		return false
+	}
+	if (tags["tourism"] == "artwork" || tags["tourism"] == "gallery") && !hasName {
+		return false
+	}
+	if tags["leisure"] == "picnic_table" && !hasName {
+		return false
+	}
+	if (tags["man_made"] == "tower" || tags["man_made"] == "bridge" || tags["man_made"] == "lighthouse") && !hasName && tags["tower:type"] != "observation" {
+		return false
+	}
+	if shop := tags["shop"]; shop != "" && !hasName {
+		switch shop {
+		case "supermarket", "convenience", "bakery", "bicycle", "outdoor", "general":
+			// keep useful outdoor shops even if unnamed
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func classifyOSMIcon(tags map[string]string) string {
 	switch {
-	case tags["amenity"] == "drinking_water" || tags["natural"] == "spring" || tags["amenity"] == "water_point":
-		return "water"
-	case tags["tourism"] == "camp_site" || tags["tourism"] == "camp_pitch":
+	case tags["tourism"] == "camp_site" || tags["tourism"] == "camp_pitch" || tags["tourism"] == "caravan_site":
 		return "camp"
-	case tags["tourism"] == "alpine_hut" || tags["tourism"] == "wilderness_hut" || tags["amenity"] == "shelter" || tags["tourism"] == "chalet":
+	case tags["leisure"] == "firepit" || tags["amenity"] == "bbq" || tags["tourism"] == "picnic_site" || tags["leisure"] == "picnic_table" || tags["fireplace"] == "yes":
+		return "campfire"
+	case tags["waterway"] == "waterfall":
+		return "waterfall"
+	case tags["natural"] == "spring" || tags["natural"] == "hot_spring":
+		return "spring"
+	case tags["natural"] == "beach" || tags["leisure"] == "swimming_area" || tags["leisure"] == "sauna" || tags["amenity"] == "public_bath":
+		return "swimming"
+	case tags["amenity"] == "drinking_water" || tags["amenity"] == "water_point" || tags["man_made"] == "water_tap" || tags["man_made"] == "water_well":
+		return "water"
+	case tags["amenity"] == "shelter" || tags["tourism"] == "lean_to" || tags["shelter_type"] != "":
+		return "shelter"
+	case tags["tourism"] == "alpine_hut" || tags["tourism"] == "wilderness_hut" || tags["tourism"] == "chalet":
 		return "hut"
-	case tags["shop"] == "bicycle" || tags["amenity"] == "bicycle_repair_station":
+	case tags["tourism"] == "hotel" || tags["tourism"] == "hostel" || tags["tourism"] == "guest_house" || tags["tourism"] == "motel" || tags["tourism"] == "apartment":
+		return "lodging"
+	case tags["shop"] == "bicycle" || tags["amenity"] == "bicycle_repair_station" || tags["amenity"] == "bicycle_rental":
 		return "bike"
-	case tags["shop"] == "supermarket" || tags["shop"] == "bakery" || tags["shop"] == "convenience" || tags["amenity"] == "restaurant" || tags["amenity"] == "cafe":
+	case tags["amenity"] == "cafe" || tags["shop"] == "bakery" || tags["shop"] == "coffee" || tags["shop"] == "pastry":
+		return "cafe"
+	case tags["shop"] != "" || tags["amenity"] == "marketplace":
+		return "shop"
+	case tags["amenity"] == "restaurant" || tags["amenity"] == "fast_food" || tags["amenity"] == "pub" || tags["amenity"] == "biergarten" || tags["amenity"] == "bar":
 		return "food"
-	case tags["natural"] == "peak" || tags["natural"] == "saddle" || tags["mountain_pass"] == "yes":
+	case tags["tourism"] == "viewpoint" || (tags["man_made"] == "tower" && tags["tower:type"] == "observation"):
+		return "viewpoint"
+	case tags["natural"] == "saddle" || tags["mountain_pass"] == "yes":
+		return "pass"
+	case tags["natural"] == "peak" || tags["natural"] == "volcano" || tags["natural"] == "hill":
 		return "peak"
-	case tags["amenity"] == "parking" || tags["railway"] == "station" || tags["railway"] == "halt":
+	case tags["railway"] == "station" || tags["railway"] == "halt" || tags["railway"] == "tram_stop" || tags["aerialway"] == "station":
+		return "train"
+	case tags["highway"] == "bus_stop" || tags["amenity"] == "bus_station" || tags["amenity"] == "ferry_terminal":
+		return "bus"
+	case tags["highway"] == "trailhead" || tags["tourism"] == "information":
+		return "trailhead"
+	case tags["amenity"] == "parking":
 		return "parking"
+	case tags["man_made"] == "bridge" || tags["bridge"] == "yes" || tags["ford"] == "yes":
+		return "bridge"
+	case tags["historic"] != "" || tags["tourism"] == "museum" || tags["tourism"] == "attraction" || tags["amenity"] == "place_of_worship" || tags["natural"] == "cave_entrance" || tags["natural"] == "glacier" || tags["man_made"] == "lighthouse" || tags["man_made"] == "tower":
+		return "landmark"
+	case tags["hazard"] != "" || tags["emergency"] != "":
+		return "hazard"
 	default:
-		return "note"
+		return "flag"
 	}
 }
 
-func defaultOSMName(tags map[string]string, cat string) string {
-	for _, k := range []string{"tourism", "amenity", "natural", "shop", "railway"} {
-		if v := tags[k]; v != "" {
-			return strings.ReplaceAll(strings.Title(strings.ReplaceAll(v, "_", " ")), "  ", " ")
+func osmTypeLabel(tags map[string]string, icon string) string {
+	if st := tags["shelter_type"]; st != "" {
+		return humanizeTag(st)
+	}
+	for _, k := range []string{"tourism", "amenity", "natural", "shop", "waterway", "railway", "highway", "leisure", "historic", "man_made", "aerialway", "place"} {
+		if v := tags[k]; v != "" && v != "yes" {
+			return humanizeTag(v)
 		}
 	}
-	return strings.Title(cat)
+	if tags["mountain_pass"] == "yes" {
+		return "Mountain Pass"
+	}
+	return humanizeTag(icon)
+}
+
+func defaultOSMName(tags map[string]string, icon string) string {
+	return osmTypeLabel(tags, icon)
+}
+
+func humanizeTag(s string) string {
+	s = strings.TrimSpace(strings.ReplaceAll(s, "_", " "))
+	if s == "" {
+		return "Point of Interest"
+	}
+	words := strings.Fields(s)
+	for i, w := range words {
+		runes := []rune(strings.ToLower(w))
+		if len(runes) > 0 {
+			runes[0] = unicode.ToUpper(runes[0])
+		}
+		words[i] = string(runes)
+	}
+	return strings.Join(words, " ")
+}
+
+func parseOSMEle(eleStr string) (float64, bool) {
+	if eleStr == "" {
+		return 0, false
+	}
+	clean := strings.TrimSpace(strings.TrimSuffix(strings.ReplaceAll(eleStr, ",", "."), "m"))
+	fields := strings.Fields(clean)
+	if len(fields) == 0 {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
 }
 
 func buildOSMDesc(tags map[string]string) string {

@@ -1,3 +1,7 @@
+import type { WaypointIconId } from './waypointIcons';
+
+export type { WaypointIconId };
+
 export type ActivityType =
   | 'hiking'
   | 'backcountry_skiing'
@@ -106,6 +110,7 @@ export interface Waypoint {
   name: string;
   desc: string;
   category: WaypointCategory;
+  icon?: WaypointIconId;
   lat: number;
   lon: number;
   ele: number;
@@ -119,11 +124,14 @@ export interface POI {
   name: string;
   desc?: string;
   category: WaypointCategory;
+  icon?: WaypointIconId;
+  poi_type?: string;
   lat: number;
   lon: number;
   ele?: number;
   has_ele?: boolean;
   source: 'osm' | 'archive';
+  distance_m?: number;
 }
 
 export interface TrackDetail {
@@ -208,16 +216,17 @@ export const WAYPOINT_CATEGORIES: {
   label: string;
   color: string;
   glyph: string;
+  icon: WaypointIconId;
 }[] = [
-  { id: 'camp', label: 'Camp', color: '#16a34a', glyph: '⛺' },
-  { id: 'water', label: 'Water', color: '#0284c7', glyph: '💧' },
-  { id: 'hut', label: 'Hut / Shelter', color: '#b45309', glyph: '🏠' },
-  { id: 'food', label: 'Food / Shop', color: '#ea580c', glyph: '🍴' },
-  { id: 'peak', label: 'Peak / Pass', color: '#7c3aed', glyph: '▲' },
-  { id: 'parking', label: 'Transit / Park', color: '#475569', glyph: 'P' },
-  { id: 'bike', label: 'Bike Shop', color: '#0891b2', glyph: '🚲' },
-  { id: 'hazard', label: 'Hazard', color: '#dc2626', glyph: '!' },
-  { id: 'note', label: 'Note', color: '#2563eb', glyph: '•' },
+  { id: 'camp', label: 'Camp', color: '#16a34a', glyph: '⛺', icon: 'camp' },
+  { id: 'water', label: 'Water', color: '#0284c7', glyph: '💧', icon: 'water' },
+  { id: 'hut', label: 'Hut / Shelter', color: '#b45309', glyph: '🏠', icon: 'hut' },
+  { id: 'food', label: 'Food / Shop', color: '#ea580c', glyph: '🍴', icon: 'food' },
+  { id: 'peak', label: 'Peak / Pass', color: '#7c3aed', glyph: '▲', icon: 'peak' },
+  { id: 'parking', label: 'Transit / Park', color: '#475569', glyph: 'P', icon: 'parking' },
+  { id: 'bike', label: 'Bike Shop', color: '#0891b2', glyph: '🚲', icon: 'bike' },
+  { id: 'hazard', label: 'Hazard', color: '#dc2626', glyph: '!', icon: 'hazard' },
+  { id: 'note', label: 'Note', color: '#2563eb', glyph: '•', icon: 'flag' },
 ];
 
 export const ACTIVITY_OPTIONS: { id: ActivityType; label: string; color: string }[] = [

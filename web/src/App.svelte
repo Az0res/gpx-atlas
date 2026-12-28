@@ -28,7 +28,9 @@
     type TripDetail,
     type Waypoint,
     type WaypointCategory,
+    type WaypointIconId,
   } from './lib/types';
+  import { categoryForIcon, resolveWaypointIcon } from './lib/waypointIcons';
 
   let mapRef: MapCanvas | null = $state(null);
 
@@ -125,7 +127,7 @@
 
   // Add waypoint state
   let addingWaypointMode = $state(false);
-  let newWptCategory = $state<WaypointCategory>('camp');
+  let newWptIcon = $state<WaypointIconId>('camp');
   let newWptName = $state('');
   let newWptDesc = $state('');
 
@@ -859,13 +861,17 @@
   async function addWaypointToActive(w: {
     name: string;
     desc?: string;
-    category: WaypointCategory;
+    category?: WaypointCategory;
+    icon?: WaypointIconId;
     lat: number;
     lon: number;
     ele?: number;
     has_ele?: boolean;
     source?: string;
   }) {
+    const resolvedIcon = resolveWaypointIcon(w.icon, w.category);
+    const resolvedCat = categoryForIcon(resolvedIcon.id);
+
     if (activeTab === 'plan') {
       plannerWaypoints = [
         ...plannerWaypoints,
@@ -873,7 +879,8 @@
           id: -Date.now(),
           name: w.name,
           desc: w.desc ?? '',
-          category: w.category,
+          category: resolvedCat,
+          icon: resolvedIcon.id,
           lat: w.lat,
           lon: w.lon,
           ele: w.ele ?? 0,
@@ -896,7 +903,8 @@
         trip_id: tripID,
         name: w.name,
         desc: w.desc,
-        category: w.category,
+        category: resolvedCat,
+        icon: resolvedIcon.id,
         lat: w.lat,
         lon: w.lon,
         ele: w.ele,
@@ -914,21 +922,32 @@
           waypoints: [...activeTripDetail.waypoints, created],
         };
       }
-      notify(`Imported "${created.name}" into GPX`);
+      notify(`Added "${created.name}" into GPX`);
     } catch (err) {
       notify(`Waypoint failed: ${(err as Error).message}`);
     }
   }
 
-  async function handleMapClickWaypoint(lat: number, lon: number) {
+  async function handleCreateWaypointFromMap(data: {
+    name: string;
+    desc: string;
+    icon: WaypointIconId;
+    category: WaypointCategory;
+    lat: number;
+    lon: number;
+    ele?: number;
+    has_ele?: boolean;
+  }) {
     addingWaypointMode = false;
-    const name = newWptName.trim() || `${newWptCategory} waypoint`;
     await addWaypointToActive({
-      name,
-      desc: newWptDesc.trim(),
-      category: newWptCategory,
-      lat,
-      lon,
+      name: data.name,
+      desc: data.desc,
+      category: data.category,
+      icon: data.icon,
+      lat: data.lat,
+      lon: data.lon,
+      ele: data.ele,
+      has_ele: data.has_ele,
       source: 'user',
     });
     newWptName = '';
@@ -940,6 +959,7 @@
       name: p.name,
       desc: p.desc,
       category: p.category,
+      icon: p.icon,
       lat: p.lat,
       lon: p.lon,
       ele: p.ele,
@@ -950,15 +970,45 @@
 
   async function handleUpdateWaypoint(
     w: Waypoint,
-    patch: { name: string; desc: string; category: WaypointCategory },
+    patch: {
+      name: string;
+      desc: string;
+      category: WaypointCategory;
+      icon: WaypointIconId;
+      lat?: number;
+      lon?: number;
+      ele?: number;
+      has_ele?: boolean;
+    },
   ) {
+    const resolvedIcon = resolveWaypointIcon(patch.icon, patch.category);
+    const normalizedPatch = {
+      ...patch,
+      icon: resolvedIcon.id,
+      category: categoryForIcon(resolvedIcon.id),
+    };
+
     if (activeTab === 'plan' || !w.id || w.id < 0) {
-      plannerWaypoints = plannerWaypoints.map((x) => (x === w ? { ...x, ...patch } : x));
+      plannerWaypoints = plannerWaypoints.map((x) =>
+        x === w
+          ? {
+              ...x,
+              name: normalizedPatch.name,
+              desc: normalizedPatch.desc,
+              icon: normalizedPatch.icon,
+              category: normalizedPatch.category,
+              lat: normalizedPatch.lat ?? x.lat,
+              lon: normalizedPatch.lon ?? x.lon,
+              ele: normalizedPatch.ele ?? x.ele,
+              has_ele: normalizedPatch.has_ele ?? x.has_ele,
+            }
+          : x,
+      );
       notify('Updated draft waypoint');
       return;
     }
     try {
-      const updated = await api.updateWaypoint(w.id, patch);
+      const updated = await api.updateWaypoint(w.id, normalizedPatch);
       if (activeTrackDetail) {
         activeTrackDetail = {
           ...activeTrackDetail,
@@ -1101,11 +1151,14 @@
     {hasTargetForImport}
     {targetLabel}
     {searchPlace}
+    {newWptIcon}
+    {newWptName}
+    {newWptDesc}
     onSelectTrack={handleSelectTrack}
     onMapClickPlan={handleMapClickPlan}
     onMovePlannerNode={handleMovePlannerNode}
     onRemovePlannerNode={handleRemovePlannerNode}
-    onMapClickWaypoint={handleMapClickWaypoint}
+    onCreateWaypoint={handleCreateWaypointFromMap}
     onAddSplitIndex={(idx) => (splitIndices = [...splitIndices, idx].sort((a, b) => a - b))}
     onRemoveSplitIndex={(idx) => (splitIndices = splitIndices.filter((x) => x !== idx))}
     onImportPOI={handleImportPOI}
@@ -1144,7 +1197,7 @@
     canRedo={redoStack.length > 0}
     {routingBusy}
     {addingWaypointMode}
-    {newWptCategory}
+    {newWptIcon}
     {newWptName}
     {newWptDesc}
     {importBusy}
@@ -1195,9 +1248,9 @@
       splitIndices = [];
     }}
     onToggleAddWaypoint={(on) => (addingWaypointMode = on)}
-    onNewWptChange={(name, cat, desc) => {
+    onNewWptChange={(name, icon, desc) => {
       newWptName = name;
-      newWptCategory = cat;
+      newWptIcon = icon;
       newWptDesc = desc;
     }}
     onUpdateWaypoint={handleUpdateWaypoint}
@@ -1257,7 +1310,8 @@
   {#if interactionMode !== 'browse'}
     <div class="mode-banner">
       {#if interactionMode === 'waypoint'}
-        📍 Click map to drop <strong>{newWptCategory}</strong> waypoint
+        {@const iconMeta = resolveWaypointIcon(newWptIcon)}
+        Click map to place <strong>{iconMeta.label}</strong> waypoint (suggests POIs ≤500 m)
         <button class="small" onclick={() => (addingWaypointMode = false)}>Cancel</button>
       {:else if interactionMode === 'split'}
         ✂ Click elevation chart or track on map to place day splits · Drag yellow handles to adjust

@@ -1,4 +1,6 @@
 <script lang="ts">
+  import IconPicker from './IconPicker.svelte';
+  import NearbyPOIDropdown from './NearbyPOIDropdown.svelte';
   import {
     ACTIVITY_OPTIONS,
     TRACK_ROLES,
@@ -19,7 +21,9 @@
     type TripDetail,
     type Waypoint,
     type WaypointCategory,
+    type WaypointIconId,
   } from '../types';
+  import { categoryForIcon, resolveWaypointIcon } from '../waypointIcons';
 
   export type SidebarTab = 'archive' | 'plan' | 'waypoints' | 'import';
 
@@ -54,7 +58,7 @@
     canRedo: boolean;
     routingBusy: boolean;
     addingWaypointMode: boolean;
-    newWptCategory: WaypointCategory;
+    newWptIcon: WaypointIconId;
     newWptName: string;
     newWptDesc: string;
     // Import state
@@ -103,10 +107,19 @@
     onSplitPlanned: () => void;
     // Waypoint callbacks
     onToggleAddWaypoint: (on: boolean) => void;
-    onNewWptChange: (name: string, category: WaypointCategory, desc: string) => void;
+    onNewWptChange: (name: string, icon: WaypointIconId, desc: string) => void;
     onUpdateWaypoint: (
       w: Waypoint,
-      patch: { name: string; desc: string; category: WaypointCategory },
+      patch: {
+        name: string;
+        desc: string;
+        category: WaypointCategory;
+        icon: WaypointIconId;
+        lat?: number;
+        lon?: number;
+        ele?: number;
+        has_ele?: boolean;
+      },
     ) => void;
     onDeleteWaypoint: (w: Waypoint) => void;
     onFocusCoord: (lon: number, lat: number) => void;
@@ -149,7 +162,7 @@
     canRedo,
     routingBusy,
     addingWaypointMode,
-    newWptCategory,
+    newWptIcon,
     newWptName,
     newWptDesc,
     importBusy,
@@ -210,23 +223,88 @@
   // Inline waypoint edit state
   let editingWptIdx = $state<number | null>(null);
   let editWptName = $state('');
-  let editWptCategory = $state<WaypointCategory>('note');
+  let editWptIcon = $state<WaypointIconId>('flag');
   let editWptDesc = $state('');
+  let editWptLat = $state(0);
+  let editWptLon = $state(0);
+  let editWptEle = $state<number | undefined>(undefined);
+  let editWptHasEle = $state<boolean | undefined>(undefined);
+  let editSnappedPoi = $state<POI | null>(null);
+
+  $effect(() => {
+    const _trackId = activeTrack?.id;
+    const _tripId = activeTrip?.trip.id;
+    editingWptIdx = null;
+    editSnappedPoi = null;
+  });
 
   function startEditWpt(idx: number, w: Waypoint) {
     editingWptIdx = idx;
     editWptName = w.name || '';
-    editWptCategory = w.category;
+    editWptIcon = resolveWaypointIcon(w.icon, w.category).id;
     editWptDesc = w.desc || '';
+    editWptLat = w.lat;
+    editWptLon = w.lon;
+    editWptEle = w.has_ele ? w.ele : undefined;
+    editWptHasEle = w.has_ele ? true : undefined;
+    editSnappedPoi = null;
+  }
+
+  function handleEditPickPOI(p: POI) {
+    const resolved = resolveWaypointIcon(p.icon, p.category);
+    editWptName = p.name;
+    editWptIcon = resolved.id;
+    editWptLat = p.lat;
+    editWptLon = p.lon;
+    if (p.has_ele && p.ele !== undefined) {
+      editWptEle = p.ele;
+      editWptHasEle = true;
+    } else {
+      editWptEle = undefined;
+      editWptHasEle = undefined;
+    }
+    if (!editWptDesc.trim() && p.desc) {
+      editWptDesc = p.desc;
+    }
+    editSnappedPoi = p;
+  }
+
+  function handleEditUnsnap(w: Waypoint) {
+    editWptLat = w.lat;
+    editWptLon = w.lon;
+    editWptEle = w.has_ele ? w.ele : undefined;
+    editWptHasEle = w.has_ele ? true : undefined;
+    editSnappedPoi = null;
   }
 
   function saveEditWpt(w: Waypoint) {
-    onUpdateWaypoint(w, {
+    const resolved = resolveWaypointIcon(editWptIcon);
+    const patch: {
+      name: string;
+      desc: string;
+      category: WaypointCategory;
+      icon: WaypointIconId;
+      lat?: number;
+      lon?: number;
+      ele?: number;
+      has_ele?: boolean;
+    } = {
       name: editWptName.trim(),
       desc: editWptDesc.trim(),
-      category: editWptCategory,
-    });
+      icon: resolved.id,
+      category: categoryForIcon(resolved.id),
+    };
+    if (editSnappedPoi) {
+      patch.lat = editWptLat;
+      patch.lon = editWptLon;
+      if (editWptHasEle && editWptEle !== undefined) {
+        patch.ele = editWptEle;
+        patch.has_ele = true;
+      }
+    }
+    onUpdateWaypoint(w, patch);
     editingWptIdx = null;
+    editSnappedPoi = null;
   }
 
   $effect(() => {
@@ -348,8 +426,8 @@
     }
   }
 
-  function catMeta(cat: string) {
-    return WAYPOINT_CATEGORIES.find((c) => c.id === cat) ?? WAYPOINT_CATEGORIES[WAYPOINT_CATEGORIES.length - 1];
+  function iconMeta(icon?: string, cat?: string) {
+    return resolveWaypointIcon(icon, cat);
   }
 
   const hasWaypointTarget = $derived(Boolean(activeTrack || activeTrip || tab === 'plan'));
@@ -889,24 +967,19 @@
             {:else}
               <input
                 type="text"
-                placeholder="Waypoint name (e.g. Camp 1 / Spring)"
+                placeholder="Default name (optional — or pick from nearby POIs)"
                 value={newWptName}
-                oninput={(e) => onNewWptChange(e.currentTarget.value, newWptCategory, newWptDesc)}
+                oninput={(e) => onNewWptChange(e.currentTarget.value, newWptIcon, newWptDesc)}
               />
-              <select
-                value={newWptCategory}
-                onchange={(e) =>
-                  onNewWptChange(newWptName, e.currentTarget.value as WaypointCategory, newWptDesc)}
-              >
-                {#each WAYPOINT_CATEGORIES as c}
-                  <option value={c.id}>{c.glyph} {c.label}</option>
-                {/each}
-              </select>
+              <IconPicker
+                value={newWptIcon}
+                onchange={(ic) => onNewWptChange(newWptName, ic, newWptDesc)}
+              />
               <input
                 type="text"
                 placeholder="Optional note / description"
                 value={newWptDesc}
-                oninput={(e) => onNewWptChange(newWptName, newWptCategory, e.currentTarget.value)}
+                oninput={(e) => onNewWptChange(newWptName, newWptIcon, e.currentTarget.value)}
               />
               <button
                 class:primary={!addingWaypointMode}
@@ -914,9 +987,12 @@
                 onclick={() => onToggleAddWaypoint(!addingWaypointMode)}
               >
                 {addingWaypointMode
-                  ? '📍 Click Map to Place Waypoint (Cancel)'
+                  ? 'Click Map to Place Waypoint (Cancel)'
                   : '+ Click Map to Add Waypoint'}
               </button>
+              <div class="muted" style="font-size:10.5px;line-height:1.35">
+                Clicking the map opens a popup proposing the 3 closest POIs within 500 m.
+              </div>
             {/if}
           </div>
 
@@ -927,25 +1003,67 @@
           {:else}
             <div class="wpt-list">
               {#each activeWaypoints as w, idx}
-                {@const meta = catMeta(w.category)}
+                {@const meta = iconMeta(w.icon, w.category)}
                 {#if editingWptIdx === idx}
                   <div class="wpt-edit-card">
+                    <NearbyPOIDropdown
+                      lat={w.lat}
+                      lon={w.lon}
+                      excludeWptId={w.id && w.id > 0 ? w.id : 0}
+                      autoOpen={!w.name?.trim()}
+                      selectedPoiId={editSnappedPoi?.id ?? null}
+                      onSelect={handleEditPickPOI}
+                    />
+                    {#if editSnappedPoi}
+                      <div class="snap-row small">
+                        <span>
+                          Snapped to POI{editSnappedPoi.distance_m !== undefined
+                            ? ` (${formatDist(editSnappedPoi.distance_m)})`
+                            : ''}
+                        </span>
+                        <button
+                          type="button"
+                          class="link-btn small"
+                          onclick={() => handleEditUnsnap(w)}
+                        >
+                          Keep original pos
+                        </button>
+                      </div>
+                    {/if}
                     <input type="text" placeholder="Waypoint name" bind:value={editWptName} />
-                    <select bind:value={editWptCategory}>
-                      {#each WAYPOINT_CATEGORIES as c}
-                        <option value={c.id}>{c.glyph} {c.label}</option>
-                      {/each}
-                    </select>
+                    <IconPicker value={editWptIcon} onchange={(ic) => (editWptIcon = ic)} compact />
                     <input type="text" placeholder="Optional note" bind:value={editWptDesc} />
                     <div class="two-col">
                       <button class="small primary" onclick={() => saveEditWpt(w)}>Save</button>
-                      <button class="small" onclick={() => (editingWptIdx = null)}>Cancel</button>
+                      <button
+                        class="small"
+                        onclick={() => {
+                          editingWptIdx = null;
+                          editSnappedPoi = null;
+                        }}
+                      >
+                        Cancel
+                      </button>
                     </div>
                   </div>
                 {:else}
                   <div class="wpt-row">
                     <button class="wpt-focus" onclick={() => onFocusCoord(w.lon, w.lat)}>
-                      <span class="dot" style="background:{meta.color}">{meta.glyph}</span>
+                      <span class="dot" style="background:{meta.color}">
+                        <svg
+                          width="12"
+                          height="12"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2.1"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          aria-hidden="true"
+                        >
+                          {@html meta.svgInner}
+                        </svg>
+                      </span>
                       <div class="ellipsis" style="text-align:left">
                         <div class="ellipsis">
                           <strong>{w.name || '(unnamed)'}</strong>
@@ -977,12 +1095,27 @@
           <div class="sec-label">Browse & Import POIs by Category</div>
           <div class="cat-grid">
             {#each WAYPOINT_CATEGORIES as c}
+              {@const cm = iconMeta(c.icon, c.id)}
               <button
                 class="cat-pill small"
                 class:active={selectedPOICategories.includes(c.id)}
                 onclick={() => onTogglePOICategory(c.id)}
               >
-                <span class="dot" style="background:{c.color}">{c.glyph}</span>
+                <span class="dot" style="background:{cm.color}">
+                  <svg
+                    width="11"
+                    height="11"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2.1"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                  >
+                    {@html cm.svgInner}
+                  </svg>
+                </span>
                 <span>{c.label}</span>
               </button>
             {/each}
@@ -998,14 +1131,28 @@
             </div>
             <div class="wpt-list">
               {#each discoveredPOIs.slice(0, 60) as p}
-                {@const meta = catMeta(p.category)}
+                {@const meta = iconMeta(p.icon, p.category)}
                 <div class="wpt-row">
                   <button class="wpt-focus" onclick={() => onFocusCoord(p.lon, p.lat)}>
-                    <span class="dot" style="background:{meta.color}">{meta.glyph}</span>
+                    <span class="dot" style="background:{meta.color}">
+                      <svg
+                        width="12"
+                        height="12"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2.1"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        aria-hidden="true"
+                      >
+                        {@html meta.svgInner}
+                      </svg>
+                    </span>
                     <div class="ellipsis" style="text-align:left">
                       <div class="ellipsis">{p.name}</div>
                       <div class="muted" style="font-size:10.5px">
-                        {p.source === 'osm' ? 'OSM' : 'Saved'} · {meta.label}
+                        {p.source === 'osm' ? 'OSM' : 'Saved'} · {p.poi_type || meta.label}
                         {p.has_ele && p.ele ? ` · ${formatEle(p.ele)}` : ''}
                       </div>
                     </div>
@@ -1430,8 +1577,8 @@
   }
 
   .dot {
-    width: 18px;
-    height: 18px;
+    width: 22px;
+    height: 22px;
     border-radius: 999px;
     display: inline-flex;
     align-items: center;
@@ -1445,8 +1592,21 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
-    max-height: 220px;
+    max-height: 280px;
     overflow-y: auto;
+  }
+
+  .snap-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 11px;
+    color: #86efac;
+    background: rgba(22, 163, 74, 0.14);
+    border: 1px solid rgba(74, 222, 128, 0.35);
+    border-radius: 6px;
+    padding: 3px 7px;
   }
 
   .wpt-row {

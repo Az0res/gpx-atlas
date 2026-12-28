@@ -118,3 +118,52 @@ func TestMultiTrackGPXPreservesDisjointSegments(t *testing.T) {
 		t.Fatalf("unexpected decoded segments: %+v", decoded)
 	}
 }
+
+func TestWaypointIconsGPXRoundTrip(t *testing.T) {
+	allIcons := []string{
+		"camp", "campfire", "water", "spring", "waterfall", "swimming",
+		"hut", "shelter", "lodging", "food", "cafe", "shop",
+		"peak", "pass", "viewpoint", "parking", "train", "bus",
+		"trailhead", "bike", "bridge", "landmark", "hazard", "flag",
+	}
+	wpts := make([]Waypoint, 0, len(allIcons))
+	for i, ic := range allIcons {
+		wpts = append(wpts, Waypoint{
+			Lat:  47.0 + float64(i)*0.001,
+			Lon:  11.0 + float64(i)*0.001,
+			Name: "Wpt " + ic,
+			Icon: ic,
+		})
+	}
+	raw, err := Marshal(&Document{Name: "Icon Test", Waypoints: wpts})
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	parsed, err := Parse(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	if len(parsed.Waypoints) != len(allIcons) {
+		t.Fatalf("expected %d waypoints, got %d", len(allIcons), len(parsed.Waypoints))
+	}
+	for i, ic := range allIcons {
+		got := parsed.Waypoints[i]
+		if got.Icon != ic {
+			t.Errorf("icon %q round-tripped as %q (cat=%q)", ic, got.Icon, got.Category)
+		}
+		if got.Category != CategoryForIcon(ic) {
+			t.Errorf("icon %q expected category %q, got %q", ic, CategoryForIcon(ic), got.Category)
+		}
+	}
+
+	// Legacy GPX compatibility: <type>hut</type> + <sym>Lodging</sym> stays hut
+	legacy := `<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1"><wpt lat="68.1" lon="27.4"><name>Old Hut</name><sym>Lodging</sym><type>hut</type></wpt></gpx>`
+	lp, err := Parse(bytes.NewReader([]byte(legacy)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lp.Waypoints) != 1 || lp.Waypoints[0].Icon != "hut" || lp.Waypoints[0].Category != "hut" {
+		t.Fatalf("legacy hut mismatch: %+v", lp.Waypoints)
+	}
+}

@@ -6,6 +6,7 @@
     type TrackColorMode,
     type WaypointCategory,
   } from '../types';
+  import { resolveWaypointIcon } from '../waypointIcons';
 
   interface Props {
     overlays: OverlayState;
@@ -265,12 +266,27 @@
         </div>
         <div class="cat-grid">
           {#each WAYPOINT_CATEGORIES as cat}
+            {@const cm = resolveWaypointIcon(cat.icon, cat.id)}
             <button
               class="cat-pill"
               class:active={overlays.poiCategories.includes(cat.id)}
               onclick={() => toggleCategory(cat.id)}
             >
-              <span class="dot" style="background:{cat.color}">{cat.glyph}</span>
+              <span class="dot" style="background:{cm.color}">
+                <svg
+                  width="11"
+                  height="11"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2.1"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  {@html cm.svgInner}
+                </svg>
+              </span>
               <span>{cat.label}</span>
             </button>
           {/each}
@@ -443,8 +459,8 @@
   }
 
   .cat-pill .dot {
-    width: 17px;
-    height: 17px;
+    width: 20px;
+    height: 20px;
     border-radius: 999px;
     display: inline-flex;
     align-items: center;

@@ -15,6 +15,7 @@ import type {
   TripDetail,
   Waypoint,
   WaypointCategory,
+  WaypointIconId,
 } from './types';
 
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
@@ -157,6 +158,7 @@ export const api = {
     name: string;
     desc?: string;
     category: WaypointCategory;
+    icon?: WaypointIconId;
     lat: number;
     lon: number;
     ele?: number;
@@ -171,7 +173,16 @@ export const api = {
 
   updateWaypoint: (
     id: number,
-    payload: { name?: string; desc?: string; category?: WaypointCategory },
+    payload: {
+      name?: string;
+      desc?: string;
+      category?: WaypointCategory;
+      icon?: WaypointIconId;
+      lat?: number;
+      lon?: number;
+      ele?: number;
+      has_ele?: boolean;
+    },
   ) =>
     jsonFetch<Waypoint>(`/api/waypoints/${id}`, {
       method: 'PATCH',
@@ -195,6 +206,23 @@ export const api = {
       include_archive: params.includeArchive ? '1' : '0',
     });
     return jsonFetch<{ pois: POI[]; notice?: string }>(`/api/pois?${q.toString()}`);
+  },
+
+  nearbyPOIs: (
+    lat: number,
+    lon: number,
+    opts?: { radius?: number; limit?: number; excludeWptId?: number },
+  ) => {
+    const q = new URLSearchParams({
+      lat: lat.toFixed(6),
+      lon: lon.toFixed(6),
+      radius: String(opts?.radius ?? 500),
+      limit: String(opts?.limit ?? 3),
+    });
+    if (opts?.excludeWptId && opts.excludeWptId > 0) {
+      q.set('exclude_wpt_id', String(opts.excludeWptId));
+    }
+    return jsonFetch<{ pois: POI[]; notice?: string }>(`/api/pois/nearby?${q.toString()}`);
   },
 
   geocode: (query: string, lat?: number, lon?: number) => {

@@ -168,11 +168,15 @@ func TestEndToEndPlanSplitWaypointsAndGeoJSON(t *testing.T) {
 		t.Fatalf("waypoint not persisted into GPX on disk: %+v", parsedDay1.Waypoints)
 	}
 
-	// 3b. Edit waypoint inline via PATCH /api/waypoints/{id} -> persists updated name/icon into GPX!
+	// 3b. Edit waypoint inline via PATCH /api/waypoints/{id} with icon + snapped coords -> persists into GPX & R-Tree!
 	rec = doJSON(t, mux, "PATCH", "/api/waypoints/1", map[string]any{
-		"name":     "Base Camp Tent",
-		"desc":     "Flat meadow",
-		"category": "camp",
+		"name":    "Base Camp Firepit",
+		"desc":    "Flat meadow",
+		"icon":    "campfire",
+		"lat":     47.2815,
+		"lon":     11.4115,
+		"ele":     1135,
+		"has_ele": true,
 	})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("update waypoint failed: %d %s", rec.Code, rec.Body.String())
@@ -181,8 +185,24 @@ func TestEndToEndPlanSplitWaypointsAndGeoJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(parsedDay1After.Waypoints) != 1 || parsedDay1After.Waypoints[0].Name != "Base Camp Tent" || parsedDay1After.Waypoints[0].Category != "camp" {
+	if len(parsedDay1After.Waypoints) != 1 || parsedDay1After.Waypoints[0].Name != "Base Camp Firepit" || parsedDay1After.Waypoints[0].Category != "camp" || parsedDay1After.Waypoints[0].Icon != "campfire" {
 		t.Fatalf("updated waypoint not persisted into GPX: %+v", parsedDay1After.Waypoints)
+	}
+	if parsedDay1After.Waypoints[0].Lat != 47.2815 || parsedDay1After.Waypoints[0].Lon != 11.4115 {
+		t.Fatalf("snapped waypoint coordinates not persisted into GPX: %+v", parsedDay1After.Waypoints[0])
+	}
+
+	// 3c. Nearby POI lookup endpoint returns archive waypoint within 500m (and respects exclude_wpt_id)
+	rec = doJSON(t, mux, "GET", "/api/pois/nearby?lat=47.2816&lon=11.4116&radius=500&limit=3", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("nearby pois failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "Base Camp Firepit") || !strings.Contains(rec.Body.String(), `"icon":"campfire"`) {
+		t.Fatalf("expected nearby archive waypoint with icon in /api/pois/nearby response: %s", rec.Body.String())
+	}
+	rec = doJSON(t, mux, "GET", "/api/pois/nearby?lat=47.2816&lon=11.4116&radius=500&limit=3&exclude_wpt_id=1", nil)
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "Base Camp Firepit") {
+		t.Fatalf("expected exclude_wpt_id=1 to omit self waypoint: %d %s", rec.Code, rec.Body.String())
 	}
 
 	// 4. Query archived waypoints by category via /api/pois (include_osm=0)
@@ -190,7 +210,7 @@ func TestEndToEndPlanSplitWaypointsAndGeoJSON(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("pois query failed: %d %s", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(rec.Body.String(), "Base Camp Tent") {
+	if !strings.Contains(rec.Body.String(), "Base Camp Firepit") {
 		t.Fatalf("expected updated camp waypoint in /api/pois response: %s", rec.Body.String())
 	}
 

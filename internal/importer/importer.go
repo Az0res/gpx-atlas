@@ -247,12 +247,14 @@ func (s *Service) IndexGPXFile(relPath, source string, priority int, statusOverr
 	// Sync waypoints embedded in GPX
 	wpts := make([]db.Waypoint, 0, len(doc.Waypoints))
 	for _, w := range doc.Waypoints {
+		icon := gpxio.NormalizeIcon(w.Icon, w.Category)
 		wpts = append(wpts, db.Waypoint{
 			TrackID:  &id,
 			TripID:   tripID,
 			Name:     w.Name,
 			Desc:     w.Desc,
-			Category: w.Category,
+			Category: gpxio.CategoryForIcon(icon),
+			Icon:     icon,
 			Lat:      w.Lat,
 			Lon:      w.Lon,
 			Ele:      w.Ele,

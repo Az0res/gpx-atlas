@@ -24,7 +24,8 @@ type Waypoint struct {
 	HasEle   bool       `json:"has_ele,omitempty"`
 	Name     string     `json:"name"`
 	Desc     string     `json:"desc,omitempty"`
-	Category string     `json:"category"` // camp, water, food, hut, peak, parking, hazard, note
+	Category string     `json:"category"` // camp, water, food, hut, peak, parking, hazard, bike, note
+	Icon     string     `json:"icon,omitempty"`
 	Time     *time.Time `json:"time,omitempty"`
 }
 
@@ -138,12 +139,25 @@ func Parse(r io.Reader) (*Document, error) {
 	}
 
 	for _, w := range gx.Wpts {
+		icon := NormalizeIcon(w.Sym, w.Type)
+		// Legacy gpx-atlas GPX files wrote <type>hut</type> + <sym>Lodging</sym>
+		if strings.EqualFold(strings.TrimSpace(w.Sym), "lodging") && strings.EqualFold(strings.TrimSpace(w.Type), "hut") {
+			icon = "hut"
+		}
+		cat := CategoryForIcon(icon)
+		if icon == "flag" && strings.TrimSpace(w.Type) != "" {
+			if c := NormalizeCategory(w.Type, ""); c != "note" {
+				cat = c
+				icon = DefaultIconForCategory(cat)
+			}
+		}
 		wp := Waypoint{
 			Lat:      w.Lat,
 			Lon:      w.Lon,
 			Name:     strings.TrimSpace(w.Name),
 			Desc:     strings.TrimSpace(w.Desc),
-			Category: NormalizeCategory(w.Type, w.Sym),
+			Category: cat,
+			Icon:     icon,
 			Time:     parseTime(w.Time),
 		}
 		if ele, ok := parseEle(w.Ele); ok {
@@ -237,14 +251,15 @@ func Marshal(doc *Document) ([]byte, error) {
 	}
 
 	for _, w := range doc.Waypoints {
-		cat := NormalizeCategory(w.Category, "")
+		icon := NormalizeIcon(w.Icon, w.Category)
+		cat := CategoryForIcon(icon)
 		xw := xmlWpt{
 			Lat:  w.Lat,
 			Lon:  w.Lon,
 			Name: w.Name,
 			Desc: w.Desc,
 			Type: cat,
-			Sym:  categoryToSymbol(cat),
+			Sym:  IconToSymbol(icon),
 		}
 		if w.HasEle {
 			xw.Ele = strconv.FormatFloat(w.Ele, 'f', -1, 64)
@@ -365,17 +380,17 @@ func MergePoints(segments [][]geo.Point) []geo.Point {
 func NormalizeCategory(typ, sym string) string {
 	s := strings.ToLower(strings.TrimSpace(typ + " " + sym))
 	switch {
-	case strings.Contains(s, "camp") || strings.Contains(s, "tent") || strings.Contains(s, "bivouac"):
+	case strings.Contains(s, "camp") || strings.Contains(s, "tent") || strings.Contains(s, "bivouac") || strings.Contains(s, "picnic") || strings.Contains(s, "firepit"):
 		return "camp"
-	case strings.Contains(s, "water") || strings.Contains(s, "spring") || strings.Contains(s, "fountain"):
+	case strings.Contains(s, "water") || strings.Contains(s, "spring") || strings.Contains(s, "fountain") || strings.Contains(s, "swim") || strings.Contains(s, "beach") || strings.Contains(s, "sauna"):
 		return "water"
-	case strings.Contains(s, "food") || strings.Contains(s, "shop") || strings.Contains(s, "market") || strings.Contains(s, "bakery") || strings.Contains(s, "restaurant") || strings.Contains(s, "cafe"):
+	case strings.Contains(s, "food") || strings.Contains(s, "shop") || strings.Contains(s, "market") || strings.Contains(s, "bakery") || strings.Contains(s, "restaurant") || strings.Contains(s, "cafe") || strings.Contains(s, "coffee"):
 		return "food"
 	case strings.Contains(s, "hut") || strings.Contains(s, "shelter") || strings.Contains(s, "cabin") || strings.Contains(s, "lodg") || strings.Contains(s, "hostel") || strings.Contains(s, "hotel"):
 		return "hut"
-	case strings.Contains(s, "peak") || strings.Contains(s, "summit") || strings.Contains(s, "pass") || strings.Contains(s, "saddle") || strings.Contains(s, "view"):
+	case strings.Contains(s, "peak") || strings.Contains(s, "summit") || strings.Contains(s, "pass") || strings.Contains(s, "saddle") || strings.Contains(s, "view") || strings.Contains(s, "scenic") || strings.Contains(s, "crossing"):
 		return "peak"
-	case strings.Contains(s, "park") || strings.Contains(s, "trailhead") || strings.Contains(s, "bus") || strings.Contains(s, "train") || strings.Contains(s, "station") || strings.Contains(s, "transit"):
+	case strings.Contains(s, "park") || strings.Contains(s, "trailhead") || strings.Contains(s, "trail head") || strings.Contains(s, "bus") || strings.Contains(s, "train") || strings.Contains(s, "station") || strings.Contains(s, "transit") || strings.Contains(s, "transportation"):
 		return "parking"
 	case strings.Contains(s, "hazard") || strings.Contains(s, "danger") || strings.Contains(s, "warn") || strings.Contains(s, "caution"):
 		return "hazard"
@@ -386,24 +401,208 @@ func NormalizeCategory(typ, sym string) string {
 	}
 }
 
-func categoryToSymbol(cat string) string {
-	switch cat {
+var validWaypointIcons = map[string]bool{
+	"camp":      true,
+	"campfire":  true,
+	"water":     true,
+	"spring":    true,
+	"waterfall": true,
+	"swimming":  true,
+	"hut":       true,
+	"shelter":   true,
+	"lodging":   true,
+	"food":      true,
+	"cafe":      true,
+	"shop":      true,
+	"peak":      true,
+	"pass":      true,
+	"viewpoint": true,
+	"parking":   true,
+	"train":     true,
+	"bus":       true,
+	"trailhead": true,
+	"bike":      true,
+	"bridge":    true,
+	"landmark":  true,
+	"hazard":    true,
+	"flag":      true,
+}
+
+func DefaultIconForCategory(cat string) string {
+	switch NormalizeCategory(cat, "") {
+	case "camp":
+		return "camp"
+	case "water":
+		return "water"
+	case "hut":
+		return "hut"
+	case "food":
+		return "food"
+	case "peak":
+		return "peak"
+	case "parking":
+		return "parking"
+	case "bike":
+		return "bike"
+	case "hazard":
+		return "hazard"
+	default:
+		return "flag"
+	}
+}
+
+func CategoryForIcon(icon string) string {
+	switch strings.ToLower(strings.TrimSpace(icon)) {
+	case "camp", "campfire":
+		return "camp"
+	case "water", "spring", "waterfall", "swimming":
+		return "water"
+	case "hut", "shelter", "lodging":
+		return "hut"
+	case "food", "cafe", "shop":
+		return "food"
+	case "peak", "pass", "viewpoint":
+		return "peak"
+	case "parking", "train", "bus", "trailhead":
+		return "parking"
+	case "bike":
+		return "bike"
+	case "hazard":
+		return "hazard"
+	default:
+		return "note"
+	}
+}
+
+// NormalizeIcon maps an explicit icon id, GPX <sym>, or fallback category/<type> to one of the 24 canonical icon ids.
+func NormalizeIcon(iconOrSym, fallbackCat string) string {
+	raw := strings.ToLower(strings.TrimSpace(iconOrSym))
+	if validWaypointIcons[raw] {
+		return raw
+	}
+	if raw == "note" {
+		return "flag"
+	}
+	if raw != "" {
+		if matched := matchIconText(raw); matched != "" {
+			return matched
+		}
+	}
+	fb := strings.ToLower(strings.TrimSpace(fallbackCat))
+	if validWaypointIcons[fb] {
+		return fb
+	}
+	if fb != "" {
+		if matched := matchIconText(fb); matched != "" {
+			return matched
+		}
+	}
+	return DefaultIconForCategory(fallbackCat)
+}
+
+func matchIconText(s string) string {
+	switch {
+	case strings.Contains(s, "campfire") || strings.Contains(s, "firepit") || strings.Contains(s, "fireplace") || strings.Contains(s, "picnic") || strings.Contains(s, "bbq") || strings.Contains(s, "grill"):
+		return "campfire"
+	case strings.Contains(s, "camp") || strings.Contains(s, "tent") || strings.Contains(s, "bivouac") || strings.Contains(s, "caravan"):
+		return "camp"
+	case strings.Contains(s, "waterfall"):
+		return "waterfall"
+	case strings.Contains(s, "water source") || strings.Contains(s, "spring"):
+		return "spring"
+	case strings.Contains(s, "swim") || strings.Contains(s, "beach") || strings.Contains(s, "sauna") || strings.Contains(s, "bath"):
+		return "swimming"
+	case strings.Contains(s, "water") || strings.Contains(s, "fountain") || strings.Contains(s, "water_tap") || strings.Contains(s, "water_well"):
+		return "water"
+	case strings.Contains(s, "shelter") || strings.Contains(s, "lean_to") || strings.Contains(s, "lean-to") || strings.Contains(s, "leanto") || strings.Contains(s, "laavu") || strings.Contains(s, "kota"):
+		return "shelter"
+	case strings.Contains(s, "hotel") || strings.Contains(s, "hostel") || strings.Contains(s, "motel") || strings.Contains(s, "guest_house") || strings.Contains(s, "lodging"):
+		return "lodging"
+	case strings.Contains(s, "hut") || strings.Contains(s, "cabin") || strings.Contains(s, "lodge") || strings.Contains(s, "chalet"):
+		return "hut"
+	case strings.Contains(s, "cafe") || strings.Contains(s, "coffee") || strings.Contains(s, "bakery") || strings.Contains(s, "pastry"):
+		return "cafe"
+	case strings.Contains(s, "shop") || strings.Contains(s, "supermarket") || strings.Contains(s, "market") || strings.Contains(s, "convenience") || strings.Contains(s, "grocery") || strings.Contains(s, "store"):
+		return "shop"
+	case strings.Contains(s, "food") || strings.Contains(s, "restaurant") || strings.Contains(s, "dining") || strings.Contains(s, "pub") || strings.Contains(s, "biergarten") || strings.Contains(s, "fast_food"):
+		return "food"
+	case strings.Contains(s, "viewpoint") || strings.Contains(s, "scenic") || strings.Contains(s, "overlook") || strings.Contains(s, "outlook") || strings.Contains(s, "observation"):
+		return "viewpoint"
+	case strings.Contains(s, "pass") || strings.Contains(s, "saddle") || strings.Contains(s, "crossing"):
+		return "pass"
+	case strings.Contains(s, "peak") || strings.Contains(s, "summit") || strings.Contains(s, "volcano") || strings.Contains(s, "mountain"):
+		return "peak"
+	case strings.Contains(s, "ground transportation") || strings.Contains(s, "train") || strings.Contains(s, "railway") || strings.Contains(s, "station") || strings.Contains(s, "halt") || strings.Contains(s, "tram") || strings.Contains(s, "aerialway") || strings.Contains(s, "cable"):
+		return "train"
+	case strings.Contains(s, "bus") || strings.Contains(s, "ferry") || strings.Contains(s, "transit"):
+		return "bus"
+	case strings.Contains(s, "trailhead") || strings.Contains(s, "trail head") || strings.Contains(s, "guidepost") || strings.Contains(s, "information"):
+		return "trailhead"
+	case strings.Contains(s, "park"):
+		return "parking"
+	case strings.Contains(s, "bike") || strings.Contains(s, "bicycle"):
+		return "bike"
+	case strings.Contains(s, "bridge") || strings.Contains(s, "ford"):
+		return "bridge"
+	case strings.Contains(s, "museum") || strings.Contains(s, "historic") || strings.Contains(s, "castle") || strings.Contains(s, "monument") || strings.Contains(s, "church") || strings.Contains(s, "attraction") || strings.Contains(s, "cave") || strings.Contains(s, "glacier") || strings.Contains(s, "landmark"):
+		return "landmark"
+	case strings.Contains(s, "hazard") || strings.Contains(s, "danger") || strings.Contains(s, "warn") || strings.Contains(s, "caution") || strings.Contains(s, "emergency"):
+		return "hazard"
+	case strings.Contains(s, "flag") || strings.Contains(s, "pin"):
+		return "flag"
+	default:
+		return ""
+	}
+}
+
+func IconToSymbol(icon string) string {
+	switch strings.ToLower(strings.TrimSpace(icon)) {
 	case "camp":
 		return "Campground"
+	case "campfire":
+		return "Picnic Area"
 	case "water":
 		return "Drinking Water"
+	case "spring":
+		return "Water Source"
+	case "waterfall":
+		return "Waterfall"
+	case "swimming":
+		return "Swimming Area"
+	case "hut":
+		return "Lodge"
+	case "shelter":
+		return "Shelter"
+	case "lodging":
+		return "Hotel"
 	case "food":
 		return "Restaurant"
-	case "hut":
-		return "Lodging"
+	case "cafe":
+		return "Cafe"
+	case "shop":
+		return "Shopping Center"
 	case "peak":
 		return "Summit"
+	case "pass":
+		return "Crossing"
+	case "viewpoint":
+		return "Scenic Area"
 	case "parking":
 		return "Parking Area"
-	case "hazard":
-		return "Danger Area"
+	case "train":
+		return "Ground Transportation"
+	case "bus":
+		return "Transit"
+	case "trailhead":
+		return "Trail Head"
 	case "bike":
 		return "Bike Trail"
+	case "bridge":
+		return "Bridge"
+	case "landmark":
+		return "Museum"
+	case "hazard":
+		return "Danger Area"
 	default:
 		return "Flag, Blue"
 	}

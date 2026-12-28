@@ -70,6 +70,7 @@ type Waypoint struct {
 	Name      string  `json:"name"`
 	Desc      string  `json:"desc"`
 	Category  string  `json:"category"`
+	Icon      string  `json:"icon"`
 	Lat       float64 `json:"lat"`
 	Lon       float64 `json:"lon"`
 	Ele       float64 `json:"ele"`
@@ -190,6 +191,7 @@ CREATE TABLE IF NOT EXISTS waypoints (
 	name TEXT NOT NULL,
 	desc TEXT NOT NULL DEFAULT '',
 	category TEXT NOT NULL DEFAULT 'note',
+	icon TEXT NOT NULL DEFAULT '',
 	lat REAL NOT NULL,
 	lon REAL NOT NULL,
 	ele REAL NOT NULL DEFAULT 0,
@@ -226,8 +228,9 @@ CREATE VIRTUAL TABLE IF NOT EXISTS timeline_rtree USING rtree(
 	if err != nil {
 		return err
 	}
-	// Non-destructive migration for existing SQLite databases created before track_role existed
+	// Non-destructive migrations for existing SQLite databases
 	_, _ = s.db.Exec(`ALTER TABLE tracks ADD COLUMN track_role TEXT NOT NULL DEFAULT 'main'`)
+	_, _ = s.db.Exec(`ALTER TABLE waypoints ADD COLUMN icon TEXT NOT NULL DEFAULT ''`)
 	return nil
 }
 
@@ -664,12 +667,24 @@ func (s *Store) ListFilterFacets() (countries []string, activities []string, yea
 
 // --- Waypoints ---
 
+func defaultIconForCategory(cat string) string {
+	switch cat {
+	case "camp", "water", "hut", "food", "peak", "parking", "bike", "hazard":
+		return cat
+	default:
+		return "flag"
+	}
+}
+
 func (s *Store) InsertWaypoint(w *Waypoint) (int64, error) {
 	if w.CreatedAt == "" {
 		w.CreatedAt = time.Now().UTC().Format(time.RFC3339)
 	}
 	if w.Source == "" {
 		w.Source = "user"
+	}
+	if w.Icon == "" {
+		w.Icon = defaultIconForCategory(w.Category)
 	}
 	hasEle := 0
 	if w.HasEle {
@@ -681,9 +696,9 @@ func (s *Store) InsertWaypoint(w *Waypoint) (int64, error) {
 	}
 	defer tx.Rollback()
 	res, err := tx.Exec(`
-		INSERT INTO waypoints (track_id, trip_id, name, desc, category, lat, lon, ele, has_ele, source, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		w.TrackID, w.TripID, w.Name, w.Desc, w.Category, w.Lat, w.Lon, w.Ele, hasEle, w.Source, w.CreatedAt)
+		INSERT INTO waypoints (track_id, trip_id, name, desc, category, icon, lat, lon, ele, has_ele, source, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		w.TrackID, w.TripID, w.Name, w.Desc, w.Category, w.Icon, w.Lat, w.Lon, w.Ele, hasEle, w.Source, w.CreatedAt)
 	if err != nil {
 		return 0, err
 	}
@@ -724,10 +739,14 @@ func (s *Store) ReplaceTrackWaypoints(trackID int64, tripID *int64, wpts []Waypo
 		if src == "" {
 			src = "gpx"
 		}
+		icon := w.Icon
+		if icon == "" {
+			icon = defaultIconForCategory(w.Category)
+		}
 		res, err := tx.Exec(`
-			INSERT INTO waypoints (track_id, trip_id, name, desc, category, lat, lon, ele, has_ele, source, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			trackID, tripID, w.Name, w.Desc, w.Category, w.Lat, w.Lon, w.Ele, hasEle, src, now)
+			INSERT INTO waypoints (track_id, trip_id, name, desc, category, icon, lat, lon, ele, has_ele, source, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			trackID, tripID, w.Name, w.Desc, w.Category, icon, w.Lat, w.Lon, w.Ele, hasEle, src, now)
 		if err != nil {
 			return err
 		}
@@ -743,9 +762,31 @@ func (s *Store) ReplaceTrackWaypoints(trackID int64, tripID *int64, wpts []Waypo
 	return tx.Commit()
 }
 
-func (s *Store) UpdateWaypoint(id int64, name, desc, category string) (*Waypoint, error) {
-	if _, err := s.db.Exec(`UPDATE waypoints SET name=?, desc=?, category=? WHERE id=?`,
-		name, desc, category, id); err != nil {
+func (s *Store) UpdateWaypoint(id int64, name, desc, category, icon string, lat, lon, ele float64, hasEle bool) (*Waypoint, error) {
+	if icon == "" {
+		icon = defaultIconForCategory(category)
+	}
+	hasEleInt := 0
+	if hasEle {
+		hasEleInt = 1
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE waypoints SET name=?, desc=?, category=?, icon=?, lat=?, lon=?, ele=?, has_ele=? WHERE id=?`,
+		name, desc, category, icon, lat, lon, ele, hasEleInt, id); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`DELETE FROM waypoints_rtree WHERE id = ?`, id); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`INSERT INTO waypoints_rtree (id, min_lon, max_lon, min_lat, max_lat) VALUES (?, ?, ?, ?, ?)`,
+		id, lon, lon, lat, lat); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return s.GetWaypoint(id)
@@ -771,7 +812,7 @@ func (s *Store) DeleteWaypoint(id int64) (*Waypoint, error) {
 }
 
 func (s *Store) GetWaypoint(id int64) (*Waypoint, error) {
-	row := s.db.QueryRow(`SELECT id, track_id, trip_id, name, desc, category, lat, lon, ele, has_ele, source, created_at FROM waypoints WHERE id = ?`, id)
+	row := s.db.QueryRow(`SELECT id, track_id, trip_id, name, desc, category, icon, lat, lon, ele, has_ele, source, created_at FROM waypoints WHERE id = ?`, id)
 	return scanWaypoint(row)
 }
 
@@ -779,7 +820,7 @@ func scanWaypoint(sc scanner) (*Waypoint, error) {
 	var w Waypoint
 	var trackID, tripID sql.NullInt64
 	var hasEle int
-	err := sc.Scan(&w.ID, &trackID, &tripID, &w.Name, &w.Desc, &w.Category, &w.Lat, &w.Lon, &w.Ele, &hasEle, &w.Source, &w.CreatedAt)
+	err := sc.Scan(&w.ID, &trackID, &tripID, &w.Name, &w.Desc, &w.Category, &w.Icon, &w.Lat, &w.Lon, &w.Ele, &hasEle, &w.Source, &w.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -790,6 +831,9 @@ func scanWaypoint(sc scanner) (*Waypoint, error) {
 	if tripID.Valid {
 		v := tripID.Int64
 		w.TripID = &v
+	}
+	if w.Icon == "" {
+		w.Icon = defaultIconForCategory(w.Category)
 	}
 	w.HasEle = hasEle != 0
 	return &w, nil
@@ -822,7 +866,7 @@ func (s *Store) ListWaypoints(categories []string, tripID *int64, trackID *int64
 		args = append(args, *trackID)
 	}
 
-	q := `SELECT w.id, w.track_id, w.trip_id, w.name, w.desc, w.category, w.lat, w.lon, w.ele, w.has_ele, w.source, w.created_at FROM ` + from
+	q := `SELECT w.id, w.track_id, w.trip_id, w.name, w.desc, w.category, w.icon, w.lat, w.lon, w.ele, w.has_ele, w.source, w.created_at FROM ` + from
 	if len(where) > 0 {
 		q += " WHERE " + strings.Join(where, " AND ")
 	}
