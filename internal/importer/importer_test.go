@@ -4,10 +4,8 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
-	"image/png"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -15,7 +13,6 @@ import (
 	"github.com/Az0res/gpx-atlas/internal/db"
 	"github.com/Az0res/gpx-atlas/internal/geo"
 	"github.com/Az0res/gpx-atlas/internal/gpxio"
-	"github.com/Az0res/gpx-atlas/internal/tiles"
 )
 
 func newTestEnv(t *testing.T) (*config.Config, *db.Store, *Service) {
@@ -141,59 +138,5 @@ func TestRecursiveImportDedupeAndStravaZip(t *testing.T) {
 	}
 	if tracks[0].Name != "Zurich Gravel Spin" || tracks[0].ActivityType != "gravel" || tracks[0].Source != "strava" {
 		t.Fatalf("Strava CSV metadata not applied: %+v", tracks[0])
-	}
-}
-
-func TestGoogleTimelineTeleportFilterAndHeatmapTile(t *testing.T) {
-	cfg, store, svc := newTestEnv(t)
-
-	// Modern on-device Timeline.json with normal movement + a transatlantic flight teleport
-	modernJSON := `{
-		"semanticSegments": [
-			{
-				"startTime": "2026-05-01T10:00:00Z",
-				"timelinePath": [
-					{"point": "47.2690°, 11.4000°", "time": "2026-05-01T10:00:00Z"},
-					{"point": "47.2710°, 11.4040°", "time": "2026-05-01T10:05:00Z"},
-					{"point": "47.2740°, 11.4090°", "time": "2026-05-01T10:10:00Z"},
-					{"point": "40.7128°, -74.0060°", "time": "2026-05-01T11:00:00Z"}
-				]
-			}
-		]
-	}`
-
-	rep, err := svc.ImportUpload("Timeline.json", []byte(modernJSON))
-	if err != nil {
-		t.Fatalf("Timeline import failed: %v", err)
-	}
-	if rep.TeleportsDropped != 1 {
-		t.Fatalf("expected 1 teleport dropped, got %+v", rep)
-	}
-	if rep.TimelineSegments < 2 {
-		t.Fatalf("expected valid segments imported, got %+v", rep)
-	}
-
-	// Also verify legacy Records.json schema
-	legacyJSON := `{"locations": [
-		{"latitudeE7": 472690000, "longitudeE7": 114000000, "timestamp": "2025-04-01T08:00:00Z"},
-		{"latitudeE7": 472720000, "longitudeE7": 114050000, "timestamp": "2025-04-01T08:10:00Z"}
-	]}`
-	segs, stats, err := ParseGoogleTimeline(strings.NewReader(legacyJSON))
-	if err != nil || len(segs) != 1 || stats.TeleportsDropped != 0 {
-		t.Fatalf("legacy timeline parse failed: len=%d stats=%+v err=%v", len(segs), stats, err)
-	}
-
-	// Render a heatmap PNG tile covering Innsbruck (z=11, x=1088, y=717)
-	tileSvc := tiles.New(cfg, store)
-	pngBytes, err := tileSvc.RenderTimelineTile(11, 1088, 717)
-	if err != nil {
-		t.Fatalf("RenderTimelineTile failed: %v", err)
-	}
-	img, err := png.Decode(bytes.NewReader(pngBytes))
-	if err != nil {
-		t.Fatalf("tile is not a valid PNG: %v", err)
-	}
-	if img.Bounds().Dx() != 256 || img.Bounds().Dy() != 256 {
-		t.Fatalf("expected 256x256 tile, got %v", img.Bounds())
 	}
 }

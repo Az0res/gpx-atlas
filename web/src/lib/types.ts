@@ -162,8 +162,6 @@ export interface ImportReport {
   imported_tracks: number;
   replaced_tracks: number;
   duplicates: number;
-  timeline_segments: number;
-  teleports_dropped: number;
   countries: Record<string, number>;
   warnings?: string[];
 }
@@ -179,10 +177,10 @@ export interface HealthInfo {
   status: string;
   tracks: number;
   trips: number;
-  timeline_segments: number;
   gpx_dir: string;
   import_dir: string;
   share_dir: string;
+  cache_max_mb?: number;
   has_finland_topo?: boolean;
 }
 
@@ -201,14 +199,32 @@ export interface OverlayState {
   secondaryBaseOpacity: number;
   slopeEnabled: boolean;
   slopeOpacity: number;
+  gradeEnabled: boolean;
+  gradeOpacity: number;
+  routeGradeEnabled: boolean;
   showAllGpx: boolean;
   allGpxOpacity: number;
   colorMode: TrackColorMode;
-  timelineEnabled: boolean;
-  timelineOpacity: number;
   poiCategories: WaypointCategory[];
   poiIncludeOSM: boolean;
   poiIncludeArchive: boolean;
+}
+
+export const GRADE_BANDS: { maxPct: number; label: string; color: string; textColor: string }[] = [
+  { maxPct: 5, label: '<5%', color: '#38bdf8', textColor: '#0f172a' },
+  { maxPct: 10, label: '5-10%', color: '#22c55e', textColor: '#052e16' },
+  { maxPct: 15, label: '10-15%', color: '#facc15', textColor: '#0f172a' },
+  { maxPct: 25, label: '15-25%', color: '#f97316', textColor: '#0f172a' },
+  { maxPct: 35, label: '25-35%', color: '#ef4444', textColor: '#ffffff' },
+  { maxPct: Infinity, label: '35%+', color: '#a855f7', textColor: '#ffffff' },
+];
+
+export function gradeColorForPct(absGradePct: number): string {
+  const g = Number.isFinite(absGradePct) ? Math.abs(absGradePct) : 0;
+  for (const b of GRADE_BANDS) {
+    if (g < b.maxPct) return b.color;
+  }
+  return GRADE_BANDS[GRADE_BANDS.length - 1].color;
 }
 
 export const WAYPOINT_CATEGORIES: {

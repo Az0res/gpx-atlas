@@ -8,6 +8,7 @@
   import Sidebar, { type SidebarTab } from './lib/components/Sidebar.svelte';
   import {
     computeSegmentStats,
+    gradeColorForPct,
     haversineM,
     roleColor,
     type DetailPoint,
@@ -32,9 +33,11 @@
     type WaypointIconId,
   } from './lib/types';
   import {
-    composeProjectRoute,
+    analyzeProjectRoute,
+    composeFromAnalysis,
     toggleVariantSelection,
     type ComposedProjectRoute,
+    type ProjectRouteAnalysis,
   } from './lib/routeComposer';
   import { buildComposedGPX, downloadTextFile, slugifyFilename } from './lib/gpxExport';
   import { categoryForIcon, resolveWaypointIcon } from './lib/waypointIcons';
@@ -91,16 +94,16 @@
     secondaryBaseOpacity: 0.45,
     slopeEnabled: false,
     slopeOpacity: 0.65,
+    gradeEnabled: false,
+    gradeOpacity: 0.62,
+    routeGradeEnabled: false,
     showAllGpx: true,
     allGpxOpacity: 0.9,
     colorMode: 'activity',
-    timelineEnabled: false,
-    timelineOpacity: 0.8,
     poiCategories: [],
     poiIncludeOSM: true,
     poiIncludeArchive: true,
   });
-  let timelineVersion = $state(1);
 
   // POIs & place search state
   let currentBBox = $state<[number, number, number, number] | null>(null);
@@ -195,14 +198,16 @@
 
   const isPlanningActive = $derived(activeTab === 'plan' || plannerNodes.length > 0 && !activeTrackDetail && !activeTripDetail);
 
-  const composedRoute = $derived.by<ComposedProjectRoute | null>(() => {
+  // Memoized 2-stage route composition: variant snapping/delta analysis only runs when tracks/points change;
+  // toggling checkboxes only runs the fast splice & waypoint itinerary pass.
+  const projectAnalysis = $derived.by<ProjectRouteAnalysis | null>(() => {
     if (!activeTripDetail) return null;
-    return composeProjectRoute(
-      activeTripDetail.tracks,
-      projectTrackPoints,
-      activeTripDetail.waypoints,
-      activeVariantIds,
-    );
+    return analyzeProjectRoute(activeTripDetail.tracks, projectTrackPoints);
+  });
+
+  const composedRoute = $derived.by<ComposedProjectRoute | null>(() => {
+    if (!activeTripDetail || !projectAnalysis) return null;
+    return composeFromAnalysis(projectAnalysis, activeTripDetail.waypoints, activeVariantIds);
   });
 
   const showingSingleProjectTrackProfile = $derived(
@@ -252,6 +257,33 @@
   });
 
   const elevationComposedSpans = $derived.by(() => {
+    if (overlays.routeGradeEnabled && activePoints.length >= 2) {
+      const spans: {
+        startIdx: number;
+        endIdx: number;
+        color: string;
+        role: TrackRole;
+        name: string;
+      }[] = [];
+      let start = 0;
+      let curColor = gradeColorForPct(activePoints[1].grade_pct);
+      for (let i = 1; i < activePoints.length; i++) {
+        const col = gradeColorForPct(activePoints[i].grade_pct);
+        if (col !== curColor) {
+          spans.push({ startIdx: start, endIdx: i - 1, color: curColor, role: 'main', name: '' });
+          start = i - 1;
+          curColor = col;
+        }
+      }
+      spans.push({
+        startIdx: start,
+        endIdx: activePoints.length - 1,
+        color: curColor,
+        role: 'main',
+        name: '',
+      });
+      return spans;
+    }
     if (activeTab === 'plan' || showingSingleProjectTrackProfile || !composedRoute) return [];
     return composedRoute.activeSpans.map((sp) => ({
       startIdx: sp.startIdx,
@@ -1095,18 +1127,29 @@
     patch: { name?: string; activity_type?: string; track_role?: TrackRole },
   ) {
     try {
-      await api.updateTrack(id, patch);
+      const updated = await api.updateTrack(id, patch);
       notify('Track updated');
-      await refreshAll();
+      // Patch local state in-place without re-reading every GPX file in the project from disk
+      tracks = tracks.map((t) => (t.id === id ? updated : t));
+      if (activeTrackDetail?.track.id === id) {
+        activeTrackDetail = { ...activeTrackDetail, track: updated };
+      }
       if (activeTripDetail && activeTripDetail.tracks.some((t) => t.id === id)) {
-        await handleSelectTrip(activeTripDetail.trip.id, {
-          fit: false,
-          manual: true,
-          focusTrackId: id,
-          openEditor: editingTrackId === id,
-        });
-      } else if (activeTrackDetail?.track.id === id) {
-        await handleSelectTrack(id, { fit: false, manual: true });
+        const nextTracks = activeTripDetail.tracks.map((t) => (t.id === id ? updated : t));
+        if (updated.track_role === 'main') {
+          activeVariantIds = activeVariantIds.filter((vid) => vid !== id);
+        }
+        activeTripDetail = { ...activeTripDetail, tracks: nextTracks };
+        activeTripDaysCoords = buildProjectTrackCoords(nextTracks);
+        const [gj, tp] = await Promise.all([api.tracksGeoJSON(filters), api.listTrips()]);
+        allTracksGeoJSON = gj;
+        trips = tp;
+        const refreshedTrip = tp.find((x) => x.id === activeTripDetail?.trip.id);
+        if (refreshedTrip && activeTripDetail) {
+          activeTripDetail = { ...activeTripDetail, trip: refreshedTrip };
+        }
+      } else {
+        allTracksGeoJSON = await api.tracksGeoJSON(filters);
       }
     } catch (err) {
       notify(`Update failed: ${(err as Error).message}`);
@@ -1500,13 +1543,7 @@
     try {
       const rep = await api.importUpload(files);
       importReport = rep;
-      if (rep.timeline_segments > 0) {
-        timelineVersion++;
-        overlays = { ...overlays, timelineEnabled: true };
-      }
-      notify(
-        `Imported ${rep.imported_tracks} track(s), ${rep.timeline_segments.toLocaleString()} timeline segs`,
-      );
+      notify(`Imported ${rep.imported_tracks} track(s), ${rep.duplicates} duplicates skipped`);
       await refreshAll();
     } catch (err) {
       notify(`Import failed: ${(err as Error).message}`);
@@ -1520,10 +1557,6 @@
     try {
       const rep = await api.importFolder(path);
       importReport = rep;
-      if (rep.timeline_segments > 0) {
-        timelineVersion++;
-        overlays = { ...overlays, timelineEnabled: true };
-      }
       notify(
         `Folder scan done: ${rep.imported_tracks} tracks, ${rep.duplicates} duplicates skipped`,
       );
@@ -1548,18 +1581,6 @@
       importBusy = false;
     }
   }
-
-  async function handleClearTimeline() {
-    if (!confirm('Clear all imported Google Timeline segments?')) return;
-    try {
-      await api.clearTimeline();
-      timelineVersion++;
-      notify('Google Timeline cleared');
-      await refreshAll();
-    } catch (err) {
-      notify(`Clear failed: ${(err as Error).message}`);
-    }
-  }
 </script>
 
 <main class="viewport">
@@ -1581,7 +1602,6 @@
     {splitIndices}
     {hoverIndex}
     {selectionRange}
-    {timelineVersion}
     {hasTargetForImport}
     {targetLabel}
     {searchPlace}
@@ -1715,14 +1735,12 @@
     onUploadFiles={handleUploadFiles}
     onScanFolder={handleScanFolder}
     onRescanArchive={handleRescanArchive}
-    onClearTimeline={handleClearTimeline}
   />
 
   <PlaceSearch {mapCenter} {sidebarOpen} onSelectPlace={handleSelectPlace} />
 
   <OverlayDrawer
     {overlays}
-    timelineCount={health?.timeline_segments ?? 0}
     {poiNotice}
     poiCount={discoveredPOIs.length}
     hasFinlandTopo={Boolean(health?.has_finland_topo)}

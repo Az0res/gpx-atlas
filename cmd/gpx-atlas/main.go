@@ -14,6 +14,7 @@ import (
 	"github.com/Az0res/gpx-atlas/internal/api"
 	"github.com/Az0res/gpx-atlas/internal/config"
 	"github.com/Az0res/gpx-atlas/internal/db"
+	"github.com/Az0res/gpx-atlas/internal/diskcache"
 	"github.com/Az0res/gpx-atlas/internal/importer"
 	"github.com/Az0res/gpx-atlas/internal/pois"
 	"github.com/Az0res/gpx-atlas/internal/routing"
@@ -35,11 +36,22 @@ func main() {
 	}
 	defer store.Close()
 
+	var pruner *diskcache.Pruner
+	if cfg.CacheMaxMB > 0 {
+		pruner = diskcache.NewPruner(cfg.CacheDir, int64(cfg.CacheMaxMB)*1024*1024)
+		go func() {
+			if st, err := pruner.Prune(); err == nil && st.FilesRemoved > 0 {
+				log.Printf("disk cache pruned %d old file(s) (%.1f MB freed)", st.FilesRemoved, float64(st.BytesRemoved)/(1024*1024))
+			}
+		}()
+	}
+
 	impSvc := importer.New(cfg, store)
-	tileSvc := tiles.New(cfg, store)
+	tileSvc := tiles.New(cfg, pruner)
 	impSvc.SetElevationSampler(tileSvc.SampleElevations)
 	routeSvc := routing.New(cfg, tileSvc)
 	poiSvc := pois.New(cfg, store)
+	poiSvc.SetPruner(pruner)
 
 	// Reconcile any existing GPX files on startup
 	if rep, err := impSvc.RescanArchive(); err != nil {

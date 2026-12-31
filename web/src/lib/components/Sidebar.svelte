@@ -147,7 +147,6 @@
     onUploadFiles: (files: FileList | File[]) => void;
     onScanFolder: (path: string) => void;
     onRescanArchive: () => void;
-    onClearTimeline: () => void;
   }
 
   let {
@@ -232,7 +231,6 @@
     onUploadFiles,
     onScanFolder,
     onRescanArchive,
-    onClearTimeline,
   }: Props = $props();
 
   // Plan save form state
@@ -1032,7 +1030,7 @@
               click <strong>In View Only</strong> to browse all.
             {:else}
               No GPX tracks yet. Switch to <strong>Plan</strong> to draw a route or
-              <strong>Import</strong> to load GPX / Garmin / Strava / Google Timeline files.
+              <strong>Import</strong> to load GPX / Garmin / Strava files.
             {/if}
           </div>
         {:else}
@@ -1588,13 +1586,13 @@
             ondrop={handleDrop}
           >
             <div style="font-size:20px">📥</div>
-            <strong>Drop GPX, Garmin FIT/TCX, Strava ZIP, or Google Timeline JSON</strong>
+            <strong>Drop GPX, Garmin FIT/TCX, or Strava ZIP files</strong>
             <label class="file-btn">
               Choose Files
               <input
                 type="file"
                 multiple
-                accept=".gpx,.fit,.tcx,.gz,.zip,.json"
+                accept=".gpx,.fit,.tcx,.gz,.zip"
                 onchange={(e) => {
                   if (e.currentTarget.files?.length) onUploadFiles(e.currentTarget.files);
                   e.currentTarget.value = '';
@@ -1606,8 +1604,8 @@
           <div class="card">
             <div class="sec-label">Recursive Local Folder Import</div>
             <div class="muted small">
-              Recursively imports `.gpx`, `.fit`, `.tcx`, `.zip`, and Timeline `.json` from a local
-              folder, auto-converting FIT/TCX to GPX under country folders and deduplicating.
+              Recursively imports `.gpx`, `.fit`, `.tcx`, and `.zip` from a local folder,
+              auto-converting FIT/TCX to GPX under country folders and deduplicating.
             </div>
             <input type="text" placeholder="/path/to/folder" bind:value={folderPath} />
             <button
@@ -1621,12 +1619,7 @@
 
           <div class="card">
             <div class="sec-label">Archive Maintenance</div>
-            <div class="two-col">
-              <button disabled={importBusy} onclick={onRescanArchive}>↻ Re-scan GPX Dir</button>
-              <button class="danger" disabled={importBusy} onclick={onClearTimeline}>
-                Clear Timeline
-              </button>
-            </div>
+            <button disabled={importBusy} onclick={onRescanArchive}>↻ Re-scan GPX Dir</button>
           </div>
 
           {#if importReport}
@@ -1636,8 +1629,6 @@
                 <span>Tracks imported: <strong>{importReport.imported_tracks}</strong></span>
                 <span>Replaced (richer): <strong>{importReport.replaced_tracks}</strong></span>
                 <span>Duplicates skipped: <strong>{importReport.duplicates}</strong></span>
-                <span>Timeline segs: <strong>{importReport.timeline_segments.toLocaleString()}</strong></span>
-                <span>Teleports dropped: <strong>{importReport.teleports_dropped.toLocaleString()}</strong></span>
               </div>
               {#if importReport.countries && Object.keys(importReport.countries).length > 0}
                 <div class="btn-wrap">

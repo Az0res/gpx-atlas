@@ -24,13 +24,11 @@ import (
 )
 
 type Report struct {
-	ImportedTracks   int                 `json:"imported_tracks"`
-	ReplacedTracks   int                 `json:"replaced_tracks"`
-	Duplicates       int                 `json:"duplicates"`
-	TimelineSegments int                 `json:"timeline_segments"`
-	TeleportsDropped int                 `json:"teleports_dropped"`
-	Countries        map[string]int      `json:"countries"`
-	Warnings         []string            `json:"warnings,omitempty"`
+	ImportedTracks int            `json:"imported_tracks"`
+	ReplacedTracks int            `json:"replaced_tracks"`
+	Duplicates     int            `json:"duplicates"`
+	Countries      map[string]int `json:"countries"`
+	Warnings       []string       `json:"warnings,omitempty"`
 }
 
 func newReport() *Report {
@@ -267,7 +265,7 @@ func (s *Service) IndexGPXFile(relPath, source string, priority int, statusOverr
 	return tr, nil
 }
 
-// ImportFolder recursively imports GPX, FIT(.gz), TCX(.gz), ZIP (including Strava exports), and Google Timeline JSON files.
+// ImportFolder recursively imports GPX, FIT(.gz), TCX(.gz), and ZIP (including Strava exports) files.
 func (s *Service) ImportFolder(rootDir string) (*Report, error) {
 	rep := newReport()
 	info, err := os.Stat(rootDir)
@@ -313,11 +311,6 @@ func (s *Service) ImportFolder(rootDir string) (*Report, error) {
 				return nil
 			}
 			s.importZipBytes(raw, d.Name(), rep)
-		case strings.HasSuffix(lower, ".json"):
-			if err := s.importJSONFile(path, rep); err != nil {
-				// Ignore non-timeline JSON files softly
-				rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s: %v", relSlash, err))
-			}
 		case isTrackFilename(lower):
 			f, err := os.Open(path)
 			if err != nil {
@@ -344,49 +337,19 @@ func (s *Service) ImportFolder(rootDir string) (*Report, error) {
 	return rep, err
 }
 
-// ImportUpload handles a single uploaded file (GPX, FIT, TCX, .gz, ZIP, or Google Timeline JSON).
+// ImportUpload handles a single uploaded file (GPX, FIT, TCX, .gz, or ZIP).
 func (s *Service) ImportUpload(filename string, raw []byte) (*Report, error) {
 	rep := newReport()
 	lower := strings.ToLower(filename)
 	switch {
 	case strings.HasSuffix(lower, ".zip"):
 		s.importZipBytes(raw, filename, rep)
-	case strings.HasSuffix(lower, ".json"):
-		segs, stats, err := ParseGoogleTimeline(bytes.NewReader(raw))
-		if err != nil {
-			return rep, err
-		}
-		n, err := s.store.InsertTimelineSegments(segs)
-		if err != nil {
-			return rep, err
-		}
-		rep.TimelineSegments += n
-		rep.TeleportsDropped += stats.TeleportsDropped
 	case isTrackFilename(lower):
 		s.importTrackBytes(raw, filename, "", "", "", nil, rep)
 	default:
 		return rep, fmt.Errorf("unsupported file type: %s", filename)
 	}
 	return rep, nil
-}
-
-func (s *Service) importJSONFile(path string, rep *Report) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	segs, stats, err := ParseGoogleTimeline(f)
-	if err != nil {
-		return err
-	}
-	n, err := s.store.InsertTimelineSegments(segs)
-	if err != nil {
-		return err
-	}
-	rep.TimelineSegments += n
-	rep.TeleportsDropped += stats.TeleportsDropped
-	return nil
 }
 
 func (s *Service) importZipBytes(raw []byte, zipName string, rep *Report) {
@@ -419,22 +382,6 @@ func (s *Service) importZipBytes(raw []byte, zipName string, rep *Report) {
 			continue
 		}
 		lower := strings.ToLower(base)
-
-		if strings.HasSuffix(lower, ".json") {
-			rc, err := zf.Open()
-			if err != nil {
-				continue
-			}
-			segs, stats, err := ParseGoogleTimeline(rc)
-			rc.Close()
-			if err == nil && len(segs) > 0 {
-				if n, err := s.store.InsertTimelineSegments(segs); err == nil {
-					rep.TimelineSegments += n
-					rep.TeleportsDropped += stats.TeleportsDropped
-				}
-			}
-			continue
-		}
 
 		if !isTrackFilename(lower) {
 			continue

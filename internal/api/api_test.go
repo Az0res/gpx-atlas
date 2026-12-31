@@ -51,7 +51,7 @@ func newTestServer(t *testing.T) (*config.Config, *http.ServeMux) {
 	t.Cleanup(func() { store.Close() })
 
 	imp := importer.New(cfg, store)
-	tl := tiles.New(cfg, store)
+	tl := tiles.New(cfg, nil)
 	rt := routing.New(cfg, tl)
 	ps := pois.New(cfg, store)
 	srv := New(cfg, store, imp, rt, tl, ps)
@@ -277,5 +277,44 @@ func TestEndToEndPlanSplitWaypointsAndGeoJSON(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &tripAfter)
 	if tripAfter.Trip.TotalDistM != origDist {
 		t.Fatalf("shortcut should not inflate trip main distance: orig=%.1f after=%.1f", origDist, tripAfter.Trip.TotalDistM)
+	}
+
+	// 8. Metadata & waypoint edits keep file_mtime synced so Archive Rescan doesn't re-index them
+	rec = doJSON(t, mux, "PATCH", "/api/tracks/1", map[string]any{"name": "Day 1 Renamed"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("patch track failed: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doJSON(t, mux, "POST", "/api/archive/rescan", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("rescan failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var rescanRep struct {
+		ImportedTracks int `json:"imported_tracks"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &rescanRep)
+	if rescanRep.ImportedTracks != 0 {
+		t.Fatalf("expected 0 re-indexed tracks after metadata/waypoint sync, got %d", rescanRep.ImportedTracks)
+	}
+
+	// 9. GET /api/tracks/1 memoization invalidates properly after reverse
+	rec = doJSON(t, mux, "GET", "/api/tracks/1", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get track failed: %d", rec.Code)
+	}
+	var detBefore struct {
+		Points []detailPoint `json:"points"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &detBefore)
+	rec = doJSON(t, mux, "POST", "/api/tracks/1/reverse", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("reverse track failed: %d", rec.Code)
+	}
+	rec = doJSON(t, mux, "GET", "/api/tracks/1", nil)
+	var detAfter struct {
+		Points []detailPoint `json:"points"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &detAfter)
+	if len(detBefore.Points) < 2 || len(detAfter.Points) < 2 || detBefore.Points[0].Lat == detAfter.Points[0].Lat {
+		t.Fatalf("expected track cache invalidated after reverse: before=%v after=%v", detBefore.Points[0], detAfter.Points[0])
 	}
 }

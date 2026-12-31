@@ -20,6 +20,7 @@ import (
 
 	"github.com/Az0res/gpx-atlas/internal/config"
 	"github.com/Az0res/gpx-atlas/internal/db"
+	"github.com/Az0res/gpx-atlas/internal/diskcache"
 	"github.com/Az0res/gpx-atlas/internal/geo"
 	"github.com/Az0res/gpx-atlas/internal/gpxio"
 	"github.com/Az0res/gpx-atlas/internal/importer"
@@ -33,34 +34,58 @@ type geoJSONCacheEntry struct {
 	etag string
 }
 
-type Server struct {
-	cfg      *config.Config
-	store    *db.Store
-	importer *importer.Service
-	routing  *routing.Service
-	tiles    *tiles.Service
-	pois     *pois.Service
+type cachedTrackPoints struct {
+	fileMtime int64
+	points    []detailPoint
+}
 
-	gjMu    sync.RWMutex
-	gjCache map[string]geoJSONCacheEntry
+type Server struct {
+	cfg        *config.Config
+	store      *db.Store
+	importer   *importer.Service
+	routing    *routing.Service
+	tiles      *tiles.Service
+	pois       *pois.Service
+	httpClient *http.Client
+
+	gjCache    *diskcache.LRU[string, geoJSONCacheEntry]
+	trackCache *diskcache.LRU[int64, cachedTrackPoints]
+
+	eleMu      sync.Mutex
+	eleChecked map[int64]int64 // trackID -> file_mtime where DEM auto-fill already ran
 }
 
 func New(cfg *config.Config, store *db.Store, imp *importer.Service, rt *routing.Service, tl *tiles.Service, ps *pois.Service) *Server {
 	return &Server{
-		cfg:      cfg,
-		store:    store,
-		importer: imp,
-		routing:  rt,
-		tiles:    tl,
-		pois:     ps,
-		gjCache:  make(map[string]geoJSONCacheEntry),
+		cfg:        cfg,
+		store:      store,
+		importer:   imp,
+		routing:    rt,
+		tiles:      tl,
+		pois:       ps,
+		httpClient: &http.Client{Timeout: 8 * time.Second},
+		gjCache:    diskcache.NewLRU[string, geoJSONCacheEntry](24),
+		trackCache: diskcache.NewLRU[int64, cachedTrackPoints](32),
+		eleChecked: make(map[int64]int64),
 	}
 }
 
 func (s *Server) invalidateGeoJSONCache() {
-	s.gjMu.Lock()
-	s.gjCache = make(map[string]geoJSONCacheEntry)
-	s.gjMu.Unlock()
+	s.gjCache.Clear()
+}
+
+func (s *Server) invalidateTrackCache(id int64) {
+	if id > 0 {
+		s.trackCache.Delete(id)
+		s.eleMu.Lock()
+		delete(s.eleChecked, id)
+		s.eleMu.Unlock()
+	} else {
+		s.trackCache.Clear()
+		s.eleMu.Lock()
+		s.eleChecked = make(map[int64]int64)
+		s.eleMu.Unlock()
+	}
 }
 
 func (s *Server) RegisterRoutes(mux *http.ServeMux) {
@@ -101,11 +126,9 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/import/upload", s.handleImportUpload)
 	mux.HandleFunc("POST /api/import/folder", s.handleImportFolder)
 	mux.HandleFunc("POST /api/archive/rescan", s.handleRescanArchive)
-	mux.HandleFunc("DELETE /api/timeline", s.handleClearTimeline)
 
 	mux.HandleFunc("GET /api/tiles/dem/{z}/{x}/{y}", s.handleDEMTile)
 	mux.HandleFunc("GET /api/tiles/map/{provider}/{z}/{x}/{y}", s.handleRegionalMapTile)
-	mux.HandleFunc("GET /api/tiles/timeline/{z}/{x}/{y}", s.handleTimelineTile)
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -163,16 +186,16 @@ func parseBBox(s string) (minLon, minLat, maxLon, maxLat float64, ok bool) {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	trackCount, tripCount, tlCount := s.store.CountStats()
+	trackCount, tripCount := s.store.CountStats()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":            "ok",
-		"tracks":            trackCount,
-		"trips":             tripCount,
-		"timeline_segments": tlCount,
-		"gpx_dir":           s.cfg.GPXDir,
-		"import_dir":        s.cfg.ImportDir,
-		"share_dir":         s.cfg.ShareDir,
-		"has_finland_topo":  s.cfg.MMLAPIKey != "",
+		"status":           "ok",
+		"tracks":           trackCount,
+		"trips":            tripCount,
+		"gpx_dir":          s.cfg.GPXDir,
+		"import_dir":       s.cfg.ImportDir,
+		"share_dir":        s.cfg.ShareDir,
+		"cache_max_mb":     s.cfg.CacheMaxMB,
+		"has_finland_topo": s.cfg.MMLAPIKey != "",
 	})
 }
 
@@ -242,9 +265,7 @@ func toCompactSegs(segs [][][2]float64) [][]compactCoord {
 
 func (s *Server) handleTracksGeoJSON(w http.ResponseWriter, r *http.Request) {
 	cacheKey := r.URL.RawQuery
-	s.gjMu.RLock()
-	cached, ok := s.gjCache[cacheKey]
-	s.gjMu.RUnlock()
+	cached, ok := s.gjCache.Get(cacheKey)
 
 	if !ok {
 		tracks, err := s.store.ListTracksWithGeom(parseTrackFilter(r))
@@ -313,12 +334,7 @@ func (s *Server) handleTracksGeoJSON(w http.ResponseWriter, r *http.Request) {
 			raw:  raw,
 			etag: `"` + hex.EncodeToString(sum[:8]) + `"`,
 		}
-		s.gjMu.Lock()
-		if len(s.gjCache) > 24 {
-			s.gjCache = make(map[string]geoJSONCacheEntry)
-		}
-		s.gjCache[cacheKey] = cached
-		s.gjMu.Unlock()
+		s.gjCache.Set(cacheKey, cached)
 	}
 
 	w.Header().Set("ETag", cached.etag)
@@ -403,54 +419,75 @@ func (s *Server) handleGetTrack(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "track not found")
 		return
 	}
-	abs := filepath.Join(s.cfg.GPXDir, filepath.FromSlash(tr.FileRelPath))
-	doc, err := gpxio.ParseFile(abs)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, fmt.Sprintf("read gpx: %v", err))
-		return
-	}
 
-	// Always auto-fill missing elevation from cached Terrarium DEM tiles and persist to disk/DB
-	allSegs := doc.AllSegments()
-	needEle := false
-	for _, seg := range allSegs {
-		for _, p := range seg {
-			if !p.HasEle {
-				needEle = true
-				break
-			}
+	var pts []detailPoint
+	if cached, ok := s.trackCache.Get(id); ok && cached.fileMtime == tr.FileMtime {
+		pts = cached.points
+	} else {
+		abs := filepath.Join(s.cfg.GPXDir, filepath.FromSlash(tr.FileRelPath))
+		doc, err := gpxio.ParseFile(abs)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, fmt.Sprintf("read gpx: %v", err))
+			return
 		}
-		if needEle {
-			break
-		}
-	}
-	if needEle && len(allSegs) > 0 {
-		newSegs := make([][]geo.Point, len(allSegs))
-		filledAny := false
-		for i, seg := range allSegs {
-			sampled := s.tiles.SampleElevations(seg, false)
-			for j := range sampled {
-				if sampled[j].HasEle && !seg[j].HasEle {
-					filledAny = true
-				}
-			}
-			newSegs[i] = sampled
-		}
-		if filledAny {
-			doc.Segments = newSegs
-			doc.Points = nil
-			allSegs = newSegs
-			if err := gpxio.WriteFile(abs, doc); err == nil {
-				if updated, err := s.importer.IndexGPXFile(tr.FileRelPath, tr.Source, tr.SourcePriority, tr.Status); err == nil {
-					if tr.TrackRole != "" && tr.TrackRole != "main" && updated.TrackRole != tr.TrackRole {
-						_ = s.store.UpdateTrackMeta(updated.ID, updated.Name, updated.ActivityType, tr.TrackRole, updated.Status, tr.Color)
-						updated, _ = s.store.GetTrack(updated.ID)
+
+		// Auto-fill missing elevation from cached Terrarium DEM tiles once per file_mtime
+		allSegs := doc.AllSegments()
+		s.eleMu.Lock()
+		alreadyChecked := s.eleChecked[id] == tr.FileMtime && tr.FileMtime > 0
+		s.eleMu.Unlock()
+
+		needEle := false
+		if !alreadyChecked {
+			for _, seg := range allSegs {
+				for _, p := range seg {
+					if !p.HasEle {
+						needEle = true
+						break
 					}
-					tr = updated
-					s.invalidateGeoJSONCache()
+				}
+				if needEle {
+					break
 				}
 			}
 		}
+		if needEle && len(allSegs) > 0 {
+			newSegs := make([][]geo.Point, len(allSegs))
+			filledAny := false
+			for i, seg := range allSegs {
+				sampled := s.tiles.SampleElevations(seg, false)
+				for j := range sampled {
+					if sampled[j].HasEle && !seg[j].HasEle {
+						filledAny = true
+					}
+				}
+				newSegs[i] = sampled
+			}
+			if filledAny {
+				doc.Segments = newSegs
+				doc.Points = nil
+				allSegs = newSegs
+				if err := gpxio.WriteFile(abs, doc); err == nil {
+					if updated, err := s.importer.IndexGPXFile(tr.FileRelPath, tr.Source, tr.SourcePriority, tr.Status); err == nil {
+						if tr.TrackRole != "" && tr.TrackRole != "main" && updated.TrackRole != tr.TrackRole {
+							_ = s.store.UpdateTrackMeta(updated.ID, updated.Name, updated.ActivityType, tr.TrackRole, updated.Status, tr.Color)
+							updated, _ = s.store.GetTrack(updated.ID)
+						}
+						tr = updated
+						s.invalidateGeoJSONCache()
+					}
+				}
+			}
+			s.eleMu.Lock()
+			s.eleChecked[id] = tr.FileMtime
+			s.eleMu.Unlock()
+		}
+
+		pts = enrichDetailPointsSegments(allSegs)
+		s.trackCache.Set(id, cachedTrackPoints{
+			fileMtime: tr.FileMtime,
+			points:    pts,
+		})
 	}
 
 	wpts, _ := s.store.ListWaypoints(nil, nil, &id, false, 0, 0, 0, 0)
@@ -459,7 +496,7 @@ func (s *Server) handleGetTrack(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"track":     tr,
-		"points":    enrichDetailPointsSegments(allSegs),
+		"points":    pts,
 		"waypoints": wpts,
 	})
 }
@@ -651,12 +688,16 @@ func (s *Server) handleUpdateTrack(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Update GPX XML metadata on disk too
+	// Update GPX XML metadata on disk too and sync file_mtime so startup rescan doesn't re-index
 	abs := filepath.Join(s.cfg.GPXDir, filepath.FromSlash(tr.FileRelPath))
 	if doc, err := gpxio.ParseFile(abs); err == nil {
 		doc.Name = name
 		doc.ActivityType = actType
-		_ = gpxio.WriteFile(abs, doc)
+		if err := gpxio.WriteFile(abs, doc); err == nil {
+			if info, err := os.Stat(abs); err == nil {
+				_ = s.store.UpdateTrackMtime(id, info.ModTime().Unix())
+			}
+		}
 	}
 
 	if err := s.store.UpdateTrackMeta(id, name, actType, trackRole, status, color); err != nil {
@@ -664,6 +705,7 @@ func (s *Server) handleUpdateTrack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.invalidateGeoJSONCache()
+	s.invalidateTrackCache(id)
 	updated, _ := s.store.GetTrack(id)
 	writeJSON(w, http.StatusOK, updated)
 }
@@ -687,6 +729,7 @@ func (s *Server) handleDeleteTrack(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.store.DeleteEmptyTrips()
 	s.invalidateGeoJSONCache()
+	s.invalidateTrackCache(id)
 	writeJSON(w, http.StatusOK, map[string]string{"deleted": tr.FileRelPath})
 }
 
@@ -746,6 +789,7 @@ func (s *Server) handleReverseTrack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.invalidateGeoJSONCache()
+	s.invalidateTrackCache(id)
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -793,6 +837,7 @@ func (s *Server) handleSimplifyTrack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.invalidateGeoJSONCache()
+	s.invalidateTrackCache(id)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"track":         updated,
 		"points_before": before,
@@ -1202,6 +1247,7 @@ func (s *Server) handleDeleteTrip(w http.ResponseWriter, r *http.Request) {
 	for _, tr := range tracks {
 		_ = os.Remove(filepath.Join(s.cfg.GPXDir, filepath.FromSlash(tr.FileRelPath)))
 		_ = s.store.DeleteTrack(tr.ID)
+		s.invalidateTrackCache(tr.ID)
 	}
 	_ = os.Remove(filepath.Join(s.cfg.GPXDir, filepath.FromSlash(trip.FolderRelPath)))
 	_ = s.store.DeleteTrip(id)
@@ -1520,7 +1566,14 @@ func (s *Server) syncTrackWaypointsToGPX(trackID int64) error {
 			Icon:     icon,
 		})
 	}
-	return gpxio.WriteFile(abs, doc)
+	if err := gpxio.WriteFile(abs, doc); err != nil {
+		return err
+	}
+	if info, err := os.Stat(abs); err == nil {
+		_ = s.store.UpdateTrackMtime(trackID, info.ModTime().Unix())
+	}
+	s.invalidateTrackCache(trackID)
+	return nil
 }
 
 func (s *Server) handleQueryPOIs(w http.ResponseWriter, r *http.Request) {
@@ -1633,8 +1686,8 @@ func (s *Server) handleElevationFill(w http.ResponseWriter, r *http.Request) {
 // --- Importers ---
 
 func (s *Server) handleImportUpload(w http.ResponseWriter, r *http.Request) {
-	// Allow large Strava ZIP / Google Timeline JSON uploads (up to 1 GB)
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<30)
+	// Allow large Strava ZIP / GPX / FIT / TCX uploads (up to 512 MB)
+	r.Body = http.MaxBytesReader(w, r.Body, 512<<20)
 	if err := r.ParseMultipartForm(64 << 20); err != nil {
 		writeErr(w, http.StatusBadRequest, fmt.Sprintf("multipart parse failed: %v", err))
 		return
@@ -1697,18 +1750,11 @@ func (s *Server) handleRescanArchive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.invalidateGeoJSONCache()
+	s.invalidateTrackCache(0)
 	writeJSON(w, http.StatusOK, rep)
 }
 
-func (s *Server) handleClearTimeline(w http.ResponseWriter, r *http.Request) {
-	if err := s.store.ClearTimeline(); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "cleared"})
-}
-
-// --- Tiles ---
+// --- Tiles & Geocoding ---
 
 type geocodeResult struct {
 	Name    string    `json:"name"`
@@ -1737,7 +1783,6 @@ func (s *Server) handleGeocode(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	client := &http.Client{Timeout: 8 * time.Second}
 	photonBase := s.cfg.PhotonURL
 	if photonBase == "" {
 		photonBase = "https://photon.komoot.io/api"
@@ -1749,7 +1794,7 @@ func (s *Server) handleGeocode(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Header.Set("User-Agent", s.cfg.UserAgent)
 
-	resp, err := client.Do(req)
+	resp, err := s.httpClient.Do(req)
 	if err == nil && resp.StatusCode == http.StatusOK {
 		defer resp.Body.Close()
 		var ph struct {
@@ -1817,7 +1862,7 @@ func (s *Server) handleGeocode(w http.ResponseWriter, r *http.Request) {
 	nomParams.Set("limit", "6")
 	nomReq, _ := http.NewRequest("GET", "https://nominatim.openstreetmap.org/search?"+nomParams.Encode(), nil)
 	nomReq.Header.Set("User-Agent", s.cfg.UserAgent)
-	nomResp, err := client.Do(nomReq)
+	nomResp, err := s.httpClient.Do(nomReq)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, "geocoder unavailable")
 		return
@@ -1889,22 +1934,6 @@ func (s *Server) handleDEMTile(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(raw)
 }
 
-func (s *Server) handleTimelineTile(w http.ResponseWriter, r *http.Request) {
-	z, x, y, ok := parseTileCoords(r)
-	if !ok {
-		http.NotFound(w, r)
-		return
-	}
-	raw, err := s.tiles.RenderTimelineTile(z, x, y)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "image/png")
-	w.Header().Set("Cache-Control", "no-cache")
-	_, _ = w.Write(raw)
-}
-
 func parseTileCoords(r *http.Request) (z, x, y int, ok bool) {
 	zStr := r.PathValue("z")
 	xStr := r.PathValue("x")
@@ -1920,8 +1949,6 @@ func mergeReports(dst, src *importer.Report) {
 	dst.ImportedTracks += src.ImportedTracks
 	dst.ReplacedTracks += src.ReplacedTracks
 	dst.Duplicates += src.Duplicates
-	dst.TimelineSegments += src.TimelineSegments
-	dst.TeleportsDropped += src.TeleportsDropped
 	for k, v := range src.Countries {
 		dst.Countries[k] += v
 	}

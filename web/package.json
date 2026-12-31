@@ -9,7 +9,6 @@
     "check": "svelte-check --tsconfig ./tsconfig.json"
   },
   "dependencies": {
-    "lucide-svelte": "^0.475.0",
     "maplibre-gl": "^5.1.0"
   },
   "devDependencies": {

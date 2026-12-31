@@ -1,16 +1,46 @@
-// Dedicated Web Worker for 2D CalTopo-style slope-angle & bold contour shading from Terrarium DEM PNGs.
-// Keeps 100% of DEM pixel decoding, Sobel gradients, and PNG encoding off the main UI thread.
+// Dedicated Web Worker for 2D terrain analysis overlays from cached Terrarium DEM PNGs:
+// - mode 'avalanche': CalTopo-style 27°-45°+ slope-angle shading + hillshade & contours
+// - mode 'grade': Full inclination percentage (%) spectrum from flat (<5%) to extreme (35%+) + contours
+// Reuses OffscreenCanvas and typed-array buffers per worker to minimize GC/RAM churn.
+
+export type TerrainTileMode = 'avalanche' | 'grade';
 
 interface TileJob {
   id: number;
+  mode: TerrainTileMode;
   z: number;
   x: number;
   y: number;
   origin: string;
 }
 
+let reuseCanvas: OffscreenCanvas | null = null;
+let reuseCtx: OffscreenCanvasRenderingContext2D | null = null;
+let reuseElev: Float32Array | null = null;
+let reuseOutImg: ImageData | null = null;
+let reuseW = 0;
+let reuseH = 0;
+
+function ensureBuffers(w: number, h: number) {
+  if (!reuseCanvas || !reuseCtx || reuseW !== w || reuseH !== h) {
+    reuseCanvas = new OffscreenCanvas(w, h);
+    reuseCtx = reuseCanvas.getContext('2d', { willReadFrequently: true });
+    if (!reuseCtx) throw new Error('OffscreenCanvas 2D unavailable');
+    reuseElev = new Float32Array(w * h);
+    reuseOutImg = reuseCtx.createImageData(w, h);
+    reuseW = w;
+    reuseH = h;
+  }
+  return {
+    canvas: reuseCanvas,
+    ctx: reuseCtx!,
+    elev: reuseElev!,
+    outImg: reuseOutImg!,
+  };
+}
+
 self.onmessage = async (ev: MessageEvent<TileJob>) => {
-  const { id, z, x, y, origin } = ev.data;
+  const { id, mode, z, x, y, origin } = ev.data;
   try {
     const resp = await fetch(`${origin}/api/tiles/dem/${z}/${x}/${y}`);
     if (!resp.ok) {
@@ -21,14 +51,11 @@ self.onmessage = async (ev: MessageEvent<TileJob>) => {
     const w = bitmap.width;
     const h = bitmap.height;
 
-    const canvas = new OffscreenCanvas(w, h);
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) throw new Error('OffscreenCanvas 2D unavailable');
+    const { canvas, ctx, elev, outImg } = ensureBuffers(w, h);
     ctx.drawImage(bitmap, 0, 0);
     bitmap.close();
 
     const src = ctx.getImageData(0, 0, w, h).data;
-    const elev = new Float32Array(w * h);
     for (let i = 0, p = 0; i < elev.length; i++, p += 4) {
       elev[i] = src[p] * 256 + src[p + 1] + src[p + 2] / 256 - 32768;
     }
@@ -38,8 +65,8 @@ self.onmessage = async (ev: MessageEvent<TileJob>) => {
     const mpp = (156543.03392 * Math.cos(latRad)) / n;
     const inv2Mpp = 1 / (2 * Math.max(mpp, 0.5));
 
-    const outImg = ctx.createImageData(w, h);
     const dst = outImg.data;
+    dst.fill(0);
 
     const lx = -0.525;
     const ly = -0.525;
@@ -71,16 +98,65 @@ self.onmessage = async (ev: MessageEvent<TileJob>) => {
           inv2Mpp;
 
         const grad = Math.hypot(dzdx, dzdy);
-        const slopeDeg = (Math.atan(grad) * 180) / Math.PI;
         const o = (row + px) * 4;
 
         const bandC = Math.floor(eC / contourStep);
         const isContour =
           z >= 10 &&
-          slopeDeg >= 4 &&
+          grad >= 0.05 &&
           (Math.floor(elev[row + x1] / contourStep) !== bandC ||
             Math.floor(elev[rowDn + px] / contourStep) !== bandC);
 
+        if (mode === 'grade') {
+          // Inclination percentage (rise/run * 100): flat (<5%) -> gentle -> moderate -> steep -> extreme (35%+)
+          const gradePct = grad * 100;
+          let r = 56;
+          let g = 189;
+          let b = 248;
+          let a = 88; // Flat (<5%): cool sky blue
+
+          if (gradePct >= 35) {
+            r = 168;
+            g = 85;
+            b = 247;
+            a = 205; // Too steep (35%+): purple
+          } else if (gradePct >= 25) {
+            r = 239;
+            g = 68;
+            b = 68;
+            a = 185; // Very steep (25-35%): red
+          } else if (gradePct >= 15) {
+            r = 249;
+            g = 115;
+            b = 22;
+            a = 165; // Steep (15-25%): orange
+          } else if (gradePct >= 10) {
+            r = 250;
+            g = 204;
+            b = 21;
+            a = 140; // Moderate (10-15%): yellow
+          } else if (gradePct >= 5) {
+            r = 34;
+            g = 197;
+            b = 94;
+            a = 112; // Gentle (5-10%): green
+          }
+
+          if (isContour) {
+            r = Math.round(r * 0.55);
+            g = Math.round(g * 0.55);
+            b = Math.round(b * 0.55);
+            a = Math.min(235, a + 35);
+          }
+          dst[o] = r;
+          dst[o + 1] = g;
+          dst[o + 2] = b;
+          dst[o + 3] = a;
+          continue;
+        }
+
+        // Avalanche slope-angle mode (27° - 45°+) + subtle hillshade & contours
+        const slopeDeg = (Math.atan(grad) * 180) / Math.PI;
         if (slopeDeg >= 27) {
           let r = 250;
           let g = 204;

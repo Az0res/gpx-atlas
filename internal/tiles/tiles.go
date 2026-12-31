@@ -17,32 +17,61 @@ import (
 	"time"
 
 	"github.com/Az0res/gpx-atlas/internal/config"
-	"github.com/Az0res/gpx-atlas/internal/db"
+	"github.com/Az0res/gpx-atlas/internal/diskcache"
 	"github.com/Az0res/gpx-atlas/internal/geo"
 )
 
-type Service struct {
-	cfg    *config.Config
-	store  *db.Store
-	client *http.Client
-
-	demMu    sync.RWMutex
-	demCache map[string]image.Image // small in-mem cache of decoded DEM tiles
-
-	emptyPNG []byte
+type inflightTile struct {
+	done chan struct{}
+	data []byte
+	ct   string
+	err  error
 }
 
-func New(cfg *config.Config, store *db.Store) *Service {
+type Service struct {
+	cfg      *config.Config
+	pruner   *diskcache.Pruner
+	client   *http.Client
+	demCache *diskcache.LRU[string, image.Image]
+	emptyPNG []byte
+
+	sfMu     sync.Mutex
+	inflight map[string]*inflightTile
+}
+
+func New(cfg *config.Config, pruner *diskcache.Pruner) *Service {
 	empty := image.NewNRGBA(image.Rect(0, 0, 256, 256))
 	var buf bytes.Buffer
 	_ = png.Encode(&buf, empty)
 	return &Service{
 		cfg:      cfg,
-		store:    store,
+		pruner:   pruner,
 		client:   &http.Client{Timeout: 15 * time.Second},
-		demCache: make(map[string]image.Image),
+		demCache: diskcache.NewLRU[string, image.Image](64),
 		emptyPNG: buf.Bytes(),
+		inflight: make(map[string]*inflightTile),
 	}
+}
+
+// singleflight deduplicates concurrent upstream fetches for the exact same tile key.
+func (s *Service) singleflight(key string, fn func() ([]byte, string, error)) ([]byte, string, error) {
+	s.sfMu.Lock()
+	if c, ok := s.inflight[key]; ok {
+		s.sfMu.Unlock()
+		<-c.done
+		return c.data, c.ct, c.err
+	}
+	c := &inflightTile{done: make(chan struct{})}
+	s.inflight[key] = c
+	s.sfMu.Unlock()
+
+	c.data, c.ct, c.err = fn()
+	close(c.done)
+
+	s.sfMu.Lock()
+	delete(s.inflight, key)
+	s.sfMu.Unlock()
+	return c.data, c.ct, c.err
 }
 
 // --- Cached Regional Topo Map Tile Proxy (Scandinavia: Norway Kartverket, Sweden Lantmäteriet, Finland MML) ---
@@ -74,40 +103,44 @@ func (s *Service) GetRegionalMapTile(provider string, z, x, y int) ([]byte, stri
 	}
 
 	diskPath := filepath.Join(s.cfg.CacheDir, "maps", provider, strconv.Itoa(z), strconv.Itoa(x), fmt.Sprintf("%d.png", y))
-	if info, err := os.Stat(diskPath); err == nil && time.Since(info.ModTime()) < 30*24*time.Hour {
+	if raw, err := os.ReadFile(diskPath); err == nil && len(raw) > 0 {
+		return raw, "image/png", nil
+	}
+
+	sfKey := fmt.Sprintf("map:%s:%d/%d/%d", provider, z, x, y)
+	return s.singleflight(sfKey, func() ([]byte, string, error) {
 		if raw, err := os.ReadFile(diskPath); err == nil && len(raw) > 0 {
 			return raw, "image/png", nil
 		}
-	}
-
-	req, err := http.NewRequest("GET", upstream, nil)
-	if err != nil {
-		return nil, "", err
-	}
-	req.Header.Set("User-Agent", s.cfg.UserAgent)
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return nil, "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusNoContent {
-		return s.emptyPNG, "image/png", nil
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, "", fmt.Errorf("upstream %s status %d", provider, resp.StatusCode)
-	}
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, "", err
-	}
-	if err := os.MkdirAll(filepath.Dir(diskPath), 0o755); err == nil {
-		_ = os.WriteFile(diskPath, raw, 0o644)
-	}
-	ct := resp.Header.Get("Content-Type")
-	if ct == "" {
-		ct = "image/png"
-	}
-	return raw, ct, nil
+		req, err := http.NewRequest("GET", upstream, nil)
+		if err != nil {
+			return nil, "", err
+		}
+		req.Header.Set("User-Agent", s.cfg.UserAgent)
+		resp, err := s.client.Do(req)
+		if err != nil {
+			return nil, "", err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusNoContent {
+			return s.emptyPNG, "image/png", nil
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, "", fmt.Errorf("upstream %s status %d", provider, resp.StatusCode)
+		}
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return nil, "", err
+		}
+		if err := diskcache.WriteAtomic(diskPath, raw); err == nil {
+			s.pruner.NotifyWrite(int64(len(raw)))
+		}
+		ct := resp.Header.Get("Content-Type")
+		if ct == "" {
+			ct = "image/png"
+		}
+		return raw, ct, nil
+	})
 }
 
 // --- Terrarium DEM Tiles & Elevation Sampler ---
@@ -126,43 +159,46 @@ func (s *Service) GetDEMTileBytes(z, x, y int) ([]byte, error) {
 		return raw, nil
 	}
 
-	u := s.cfg.DEMTileURL
-	u = strings.ReplaceAll(u, "{z}", strconv.Itoa(z))
-	u = strings.ReplaceAll(u, "{x}", strconv.Itoa(x))
-	u = strings.ReplaceAll(u, "{y}", strconv.Itoa(y))
+	sfKey := fmt.Sprintf("dem:%d/%d/%d", z, x, y)
+	raw, _, err := s.singleflight(sfKey, func() ([]byte, string, error) {
+		if raw, err := os.ReadFile(diskPath); err == nil && len(raw) > 0 {
+			return raw, "image/png", nil
+		}
+		u := s.cfg.DEMTileURL
+		u = strings.ReplaceAll(u, "{z}", strconv.Itoa(z))
+		u = strings.ReplaceAll(u, "{x}", strconv.Itoa(x))
+		u = strings.ReplaceAll(u, "{y}", strconv.Itoa(y))
 
-	req, err := http.NewRequest("GET", u, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", s.cfg.UserAgent)
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("dem upstream status %d", resp.StatusCode)
-	}
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-
-	if err := os.MkdirAll(filepath.Dir(diskPath), 0o755); err == nil {
-		_ = os.WriteFile(diskPath, raw, 0o644)
-	}
-	return raw, nil
+		req, err := http.NewRequest("GET", u, nil)
+		if err != nil {
+			return nil, "", err
+		}
+		req.Header.Set("User-Agent", s.cfg.UserAgent)
+		resp, err := s.client.Do(req)
+		if err != nil {
+			return nil, "", err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return nil, "", fmt.Errorf("dem upstream status %d", resp.StatusCode)
+		}
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return nil, "", err
+		}
+		if err := diskcache.WriteAtomic(diskPath, raw); err == nil {
+			s.pruner.NotifyWrite(int64(len(raw)))
+		}
+		return raw, "image/png", nil
+	})
+	return raw, err
 }
 
 func (s *Service) getDecodedDEMTile(z, x, y int) (image.Image, error) {
 	key := fmt.Sprintf("%d/%d/%d", z, x, y)
-	s.demMu.RLock()
-	if img, ok := s.demCache[key]; ok {
-		s.demMu.RUnlock()
+	if img, ok := s.demCache.Get(key); ok {
 		return img, nil
 	}
-	s.demMu.RUnlock()
 
 	raw, err := s.GetDEMTileBytes(z, x, y)
 	if err != nil {
@@ -172,14 +208,7 @@ func (s *Service) getDecodedDEMTile(z, x, y int) (image.Image, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	s.demMu.Lock()
-	if len(s.demCache) > 64 {
-		// Simple eviction
-		s.demCache = make(map[string]image.Image)
-	}
-	s.demCache[key] = img
-	s.demMu.Unlock()
+	s.demCache.Set(key, img)
 	return img, nil
 }
 
@@ -252,211 +281,10 @@ func decodeTerrariumPixel(c color.Color) float64 {
 	return (rf*256.0 + gf + bf/256.0) - 32768.0
 }
 
-// --- Google Timeline PNG Heatmap Tile Renderer ---
-
-func (s *Service) RenderTimelineTile(z, x, y int) ([]byte, error) {
-	if z < 0 || z > 18 {
-		return s.emptyPNG, nil
-	}
-	minLon, maxLon, minLat, maxLat := tileToBBox(z, x, y, 0.08)
-	segs, err := s.store.QueryTimelineBBox(minLon, maxLon, minLat, maxLat, 180000)
-	if err != nil {
-		return nil, err
-	}
-	if len(segs) == 0 {
-		return s.emptyPNG, nil
-	}
-
-	const size = 256
-	const pad = 6
-	const gridW = size + pad*2
-	heat := make([]float32, gridW*gridW)
-
-	scale := float64(uint64(1) << uint(z))
-	originX := float64(x) * float64(size)
-	originY := float64(y) * float64(size)
-
-	toPixel := func(lat, lon float64) (float64, float64) {
-		px := ((lon+180.0)/360.0)*scale*size - originX + pad
-		latRad := lat * math.Pi / 180.0
-		py := ((1.0-math.Log(math.Tan(latRad)+1.0/math.Cos(latRad))/math.Pi)/2.0)*scale*size - originY + pad
-		return px, py
-	}
-
-	stamp := func(px, py float64, weight float32) {
-		ix, iy := int(math.Round(px)), int(math.Round(py))
-		if ix < 0 || ix >= gridW || iy < 0 || iy >= gridW {
-			return
-		}
-		heat[iy*gridW+ix] += weight
-	}
-
-	for _, seg := range segs {
-		x1, y1 := toPixel(seg.Lat1, seg.Lon1)
-		x2, y2 := toPixel(seg.Lat2, seg.Lon2)
-
-		dx := x2 - x1
-		dy := y2 - y1
-		dist := math.Hypot(dx, dy)
-		if dist < 1.0 {
-			stamp(x1, y1, 1.0)
-			continue
-		}
-		// Clip very long lines roughly to tile bounds before stepping
-		if (x1 < -pad && x2 < -pad) || (x1 > gridW+pad && x2 > gridW+pad) ||
-			(y1 < -pad && y2 < -pad) || (y1 > gridW+pad && y2 > gridW+pad) {
-			continue
-		}
-		steps := int(math.Ceil(dist))
-		if steps > 1024 {
-			steps = 1024
-		}
-		for i := 0; i <= steps; i++ {
-			t := float64(i) / float64(steps)
-			px := x1 + dx*t
-			py := y1 + dy*t
-			if px >= 0 && px < gridW && py >= 0 && py < gridW {
-				heat[int(py)*gridW+int(px)] += 0.65
-			}
-		}
-	}
-
-	// Fast separable Gaussian blur for smooth heatmap glow
-	radius := 3
-	if z >= 12 {
-		radius = 4
-	}
-	blurred := separableBlur(heat, gridW, gridW, radius)
-
-	img := image.NewNRGBA(image.Rect(0, 0, size, size))
-	// Zoom-adaptive normalization so low zoom doesn't blow out and high zoom stays visible
-	gain := 1.8
-	if z <= 6 {
-		gain = 0.6
-	} else if z <= 10 {
-		gain = 1.1
-	}
-
-	for py := 0; py < size; py++ {
-		for px := 0; px < size; px++ {
-			v := float64(blurred[(py+pad)*gridW+(px+pad)])
-			if v < 0.04 {
-				continue
-			}
-			t := math.Log1p(v*gain) / math.Log1p(18.0)
-			if t > 1.0 {
-				t = 1.0
-			}
-			c := heatPalette(t)
-			img.SetNRGBA(px, py, c)
-		}
-	}
-
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
-}
-
-func separableBlur(src []float32, w, h, radius int) []float32 {
-	kernel := make([]float32, radius*2+1)
-	sigma := float64(radius) / 2.0
-	var sum float64
-	for i := -radius; i <= radius; i++ {
-		v := math.Exp(-float64(i*i) / (2 * sigma * sigma))
-		kernel[i+radius] = float32(v)
-		sum += v
-	}
-	for i := range kernel {
-		kernel[i] /= float32(sum)
-	}
-
-	tmp := make([]float32, w*h)
-	for y := 0; y < h; y++ {
-		row := y * w
-		for x := 0; x < w; x++ {
-			var acc float32
-			for k := -radius; k <= radius; k++ {
-				nx := x + k
-				if nx >= 0 && nx < w {
-					acc += src[row+nx] * kernel[k+radius]
-				}
-			}
-			tmp[row+x] = acc
-		}
-	}
-
-	dst := make([]float32, w*h)
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			var acc float32
-			for k := -radius; k <= radius; k++ {
-				ny := y + k
-				if ny >= 0 && ny < h {
-					acc += tmp[ny*w+x] * kernel[k+radius]
-				}
-			}
-			dst[y*w+x] = acc
-		}
-	}
-	return dst
-}
-
-// heatPalette maps [0..1] to a clean transparent -> crimson -> orange -> bright gold heatmap color.
-func heatPalette(t float64) color.NRGBA {
-	alpha := uint8(math.Min(230, 45+t*205))
-	switch {
-	case t < 0.35:
-		u := t / 0.35
-		return color.NRGBA{
-			R: uint8(180 + u*65),
-			G: uint8(20 + u*45),
-			B: uint8(90 - u*55),
-			A: alpha,
-		}
-	case t < 0.7:
-		u := (t - 0.35) / 0.35
-		return color.NRGBA{
-			R: uint8(245 + u*10),
-			G: uint8(65 + u*120),
-			B: uint8(35 - u*20),
-			A: alpha,
-		}
-	default:
-		u := (t - 0.7) / 0.3
-		return color.NRGBA{
-			R: 255,
-			G: uint8(185 + u*65),
-			B: uint8(15 + u*165),
-			A: alpha,
-		}
-	}
-}
-
 func latLonToTileFloat(lat, lon float64, z int) (float64, float64) {
 	n := math.Exp2(float64(z))
 	x := (lon + 180.0) / 360.0 * n
 	latRad := lat * math.Pi / 180.0
 	y := (1.0 - math.Log(math.Tan(latRad)+1.0/math.Cos(latRad))/math.Pi) / 2.0 * n
 	return x, y
-}
-
-func tileToBBox(z, x, y int, padFrac float64) (minLon, maxLon, minLat, maxLat float64) {
-	n := math.Exp2(float64(z))
-	xMin := float64(x) - padFrac
-	xMax := float64(x+1) + padFrac
-	yMin := float64(y) - padFrac
-	yMax := float64(y+1) + padFrac
-
-	minLon = xMin/n*360.0 - 180.0
-	maxLon = xMax/n*360.0 - 180.0
-
-	latFromY := func(yf float64) float64 {
-		rad := math.Atan(math.Sinh(math.Pi * (1.0 - 2.0*yf/n)))
-		return rad * 180.0 / math.Pi
-	}
-	maxLat = latFromY(yMin)
-	minLat = latFromY(yMax)
-	return
 }

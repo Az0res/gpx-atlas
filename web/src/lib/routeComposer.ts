@@ -67,6 +67,12 @@ export interface ItineraryWaypoint {
   distToRouteM: number;
 }
 
+export interface ProjectRouteAnalysis {
+  basePoints: ComposedPoint[];
+  baseStats: ReturnType<typeof computeSegmentStats>;
+  variants: VariantAnalysis[];
+}
+
 export interface ComposedProjectRoute {
   basePoints: ComposedPoint[];
   baseStats: ReturnType<typeof computeSegmentStats>;
@@ -452,12 +458,15 @@ function minDistToCoordLines(lat: number, lon: number, lines: [number, number][]
   return best;
 }
 
-export function composeProjectRoute(
+/**
+ * Memoizable first pass: builds the continuous base main track, snaps all variant endpoints
+ * onto main, determines reverse orientation, and computes per-variant solo deltas.
+ * Only re-runs when the project's tracks or point arrays change (not on checkbox toggles).
+ */
+export function analyzeProjectRoute(
   tracks: Track[],
   trackPoints: Record<number, DetailPoint[]>,
-  waypoints: Waypoint[],
-  activeVariantIds: number[],
-): ComposedProjectRoute | null {
+): ProjectRouteAnalysis | null {
   if (tracks.length === 0) return null;
 
   const { basePoints, mainTracks } = buildBasePoints(tracks, trackPoints);
@@ -621,6 +630,20 @@ export function composeProjectRoute(
     return a.track.name.localeCompare(b.track.name);
   });
 
+  return { basePoints, baseStats, variants };
+}
+
+/**
+ * Fast second pass: splices the selected variant IDs into the cached analysis and projects waypoints.
+ */
+export function composeFromAnalysis(
+  analysis: ProjectRouteAnalysis | null,
+  waypoints: Waypoint[],
+  activeVariantIds: number[],
+): ComposedProjectRoute | null {
+  if (!analysis) return null;
+  const { basePoints, baseStats, variants } = analysis;
+
   const activeSet = new Set(activeVariantIds);
   const chosenVariants = variants.filter((v) => activeSet.has(v.track.id) && v.mode !== 'detached');
 
@@ -716,6 +739,15 @@ export function composeProjectRoute(
     onRouteWaypoints: onRouteItems.map((i) => i.waypoint),
     bypassedWaypointIds,
   };
+}
+
+export function composeProjectRoute(
+  tracks: Track[],
+  trackPoints: Record<number, DetailPoint[]>,
+  waypoints: Waypoint[],
+  activeVariantIds: number[],
+): ComposedProjectRoute | null {
+  return composeFromAnalysis(analyzeProjectRoute(tracks, trackPoints), waypoints, activeVariantIds);
 }
 
 export function getVariantHoverPreview(

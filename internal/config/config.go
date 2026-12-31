@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 )
 
 type Config struct {
@@ -10,6 +11,7 @@ type Config struct {
 	GPXDir      string
 	DBDir       string
 	CacheDir    string
+	CacheMaxMB  int
 	ImportDir   string
 	ShareDir    string
 	BRouterURL  string
@@ -21,11 +23,19 @@ type Config struct {
 }
 
 func Load() (*Config, error) {
+	cacheMaxMB := 500
+	if raw := os.Getenv("CACHE_MAX_MB"); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v >= 0 {
+			cacheMaxMB = v
+		}
+	}
+
 	cfg := &Config{
 		Addr:        envOr("ADDR", "0.0.0.0:8080"),
 		GPXDir:      envOr("GPX_DIR", "./data/gpx"),
 		DBDir:       envOr("DB_DIR", "./data/db"),
 		CacheDir:    envOr("CACHE_DIR", "./data/cache"),
+		CacheMaxMB:  cacheMaxMB,
 		ImportDir:   envOr("IMPORT_DIR", "./data/import"),
 		ShareDir:    envOr("SHARE_DIR", "./data/shared"),
 		BRouterURL:  envOr("BROUTER_URL", "https://brouter.de/brouter"),
@@ -43,7 +53,6 @@ func Load() (*Config, error) {
 		cfg.CacheDir,
 		filepath.Join(cfg.CacheDir, "dem"),
 		filepath.Join(cfg.CacheDir, "maps"),
-		filepath.Join(cfg.CacheDir, "timeline"),
 		filepath.Join(cfg.CacheDir, "pois"),
 		cfg.ImportDir,
 		cfg.ShareDir,

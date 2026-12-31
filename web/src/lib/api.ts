@@ -275,7 +275,4 @@ export const api = {
 
   rescanArchive: () =>
     jsonFetch<ImportReport>('/api/archive/rescan', { method: 'POST' }),
-
-  clearTimeline: () =>
-    jsonFetch<{ status: string }>('/api/timeline', { method: 'DELETE' }),
 };

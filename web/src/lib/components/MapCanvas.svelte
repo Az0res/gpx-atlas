@@ -10,6 +10,7 @@
     formatEle,
     formatSignedDist,
     formatSignedEle,
+    gradeColorForPct,
     haversineM,
     roleColor,
     TRACK_ROLES,
@@ -53,7 +54,6 @@
     splitIndices: number[];
     hoverIndex: number | null;
     selectionRange: [number, number] | null;
-    timelineVersion: number;
     hasTargetForImport: boolean;
     targetLabel: string;
     searchPlace?: GeocodeResult | null;
@@ -114,7 +114,6 @@
     splitIndices,
     hoverIndex,
     selectionRange,
-    timelineVersion,
     hasTargetForImport,
     targetLabel,
     searchPlace = null,
@@ -146,7 +145,7 @@
   let pendingWptMarker: maplibregl.Marker | null = null;
 
   let nodeMarkers: maplibregl.Marker[] = [];
-  let wptMarkers: maplibregl.Marker[] = [];
+  let wptMarkers: { id: number; marker: maplibregl.Marker; el: HTMLElement; baseTitle: string }[] = [];
   let poiMarkers: maplibregl.Marker[] = [];
   let splitMarkers: maplibregl.Marker[] = [];
   let variantPillMarkers: { id: number; marker: maplibregl.Marker; el: HTMLElement }[] = [];
@@ -255,11 +254,12 @@
           maxzoom: 14,
           attribution: 'Terrain © Mapzen / AWS Open Data',
         },
-        'timeline-heat': {
+        'grade-dem': {
           type: 'raster',
-          tiles: [`/api/tiles/timeline/{z}/{x}/{y}?v=${timelineVersion}`],
+          tiles: ['grade://{z}/{x}/{y}'],
           tileSize: 256,
-          maxzoom: 16,
+          maxzoom: 14,
+          attribution: 'Terrain © Mapzen / AWS Open Data',
         },
         'all-gpx': {
           type: 'geojson',
@@ -297,11 +297,11 @@
           paint: { 'raster-opacity': 0.65 },
         },
         {
-          id: 'timeline-heat',
+          id: 'grade-dem',
           type: 'raster',
-          source: 'timeline-heat',
+          source: 'grade-dem',
           layout: { visibility: 'none' },
-          paint: { 'raster-opacity': 0.8 },
+          paint: { 'raster-opacity': 0.62 },
         },
         {
           id: 'all-gpx-casing',
@@ -768,7 +768,7 @@
     }
   });
 
-  // Sync base maps, stacked overlays, slope shading, GPX visibility/colors, Timeline heatmap
+  // Sync base maps, stacked overlays, terrain slope/inclination shading, GPX visibility/colors
   $effect(() => {
     if (!map || !mapReady) return;
     for (const b of ALL_BASE_IDS) {
@@ -783,12 +783,14 @@
     map.setLayoutProperty('slope-dem', 'visibility', overlays.slopeEnabled ? 'visible' : 'none');
     map.setPaintProperty('slope-dem', 'raster-opacity', overlays.slopeOpacity);
 
-    map.setLayoutProperty(
-      'timeline-heat',
-      'visibility',
-      overlays.timelineEnabled ? 'visible' : 'none',
+    map.setLayoutProperty('grade-dem', 'visibility', overlays.gradeEnabled ? 'visible' : 'none');
+    map.setPaintProperty('grade-dem', 'raster-opacity', overlays.gradeOpacity);
+
+    map.setPaintProperty(
+      'active-segments-casing',
+      'line-color',
+      overlays.routeGradeEnabled ? '#0f172a' : '#ffffff',
     );
-    map.setPaintProperty('timeline-heat', 'raster-opacity', overlays.timelineOpacity);
 
     const gpxVis = overlays.showAllGpx ? 'visible' : 'none';
     for (const lid of ['all-gpx-casing', 'all-gpx-solid', 'all-gpx-planned', 'all-gpx-variants']) {
@@ -801,16 +803,6 @@
     map.setPaintProperty('all-gpx-planned', 'line-opacity', overlays.allGpxOpacity);
     map.setPaintProperty('all-gpx-variants', 'line-opacity', overlays.allGpxOpacity);
     map.setPaintProperty('all-gpx-casing', 'line-opacity', overlays.allGpxOpacity * 0.45);
-  });
-
-  // Reload timeline tile source when timelineVersion bumps (after import or clear)
-  $effect(() => {
-    if (!map || !mapReady) return;
-    const v = timelineVersion;
-    const src = map.getSource('timeline-heat') as maplibregl.RasterTileSource | undefined;
-    if (src && typeof src.setTiles === 'function') {
-      src.setTiles([`/api/tiles/timeline/{z}/{x}/{y}?v=${v}`]);
-    }
   });
 
   // Sync All GPX GeoJSON (exclude tracks belonging to the active composed project so bypassed main segments dim cleanly)
@@ -981,6 +973,52 @@
         }
         start = end;
         dayIdx++;
+      }
+    } else if (overlays.routeGradeEnabled && activePoints.length >= 2) {
+      // Group consecutive active route points into inclination % color buckets (flat blue -> extreme purple)
+      let curColor = gradeColorForPct(activePoints[1].grade_pct);
+      let curSeg = activePoints[0].seg_idx ?? 0;
+      let curCoords: [number, number][] = [[activePoints[0].lon, activePoints[0].lat]];
+      for (let i = 1; i < activePoints.length; i++) {
+        const p = activePoints[i];
+        const seg = p.seg_idx ?? 0;
+        const col = gradeColorForPct(p.grade_pct);
+        if (seg !== curSeg) {
+          if (curCoords.length >= 2) {
+            features.push({
+              type: 'Feature',
+              properties: { mode: 'follow', color: curColor, role: 'main' },
+              geometry: { type: 'LineString', coordinates: curCoords },
+            });
+          }
+          curSeg = seg;
+          curColor = col;
+          curCoords = [[p.lon, p.lat]];
+          continue;
+        }
+        if (col !== curColor && curCoords.length >= 2) {
+          features.push({
+            type: 'Feature',
+            properties: { mode: 'follow', color: curColor, role: 'main' },
+            geometry: { type: 'LineString', coordinates: curCoords },
+          });
+          const prev = activePoints[i - 1];
+          curColor = col;
+          curCoords = [
+            [prev.lon, prev.lat],
+            [p.lon, p.lat],
+          ];
+        } else {
+          curColor = col;
+          curCoords.push([p.lon, p.lat]);
+        }
+      }
+      if (curCoords.length >= 2) {
+        features.push({
+          type: 'Feature',
+          properties: { mode: 'follow', color: curColor, role: 'main' },
+          geometry: { type: 'LineString', coordinates: curCoords },
+        });
       }
     } else if (composedRoute && composedRoute.activeSpans.length > 0) {
       // Render composed active route with role-colored spans (blue main, green shortcut, orange alternative, red bailout)
@@ -1299,16 +1337,14 @@
     });
   }
 
-  // Sync active trip/track waypoints
+  // Sync active trip/track waypoints (rebuilt only when activeWaypoints array changes)
   $effect(() => {
     if (!map || !mapReady) return;
-    for (const m of wptMarkers) m.remove();
+    for (const item of wptMarkers) item.marker.remove();
     wptMarkers = [];
 
-    const bypassedIds = composedRoute?.bypassedWaypointIds ?? null;
     for (const w of activeWaypoints) {
       const meta = resolveWaypointIcon(w.icon, w.category);
-      const isBypassed = Boolean(w.id && bypassedIds?.has(w.id));
       const markerDom = buildLabeledMarkerEl({
         kind: 'wpt',
         icon: meta.id,
@@ -1316,10 +1352,7 @@
         name: w.name || '',
         showLabelAlways: true,
       });
-      if (isBypassed) {
-        markerDom.wrap.classList.add('bypassed');
-        markerDom.wrap.title = `${markerDom.wrap.title} · bypassed by active route`;
-      }
+      const baseTitle = markerDom.wrap.title;
 
       const mk = new maplibregl.Marker({ element: markerDom.wrap })
         .setLngLat([w.lon, w.lat])
@@ -1396,7 +1429,17 @@
         });
       };
 
-      wptMarkers.push(mk);
+      wptMarkers.push({ id: w.id ?? 0, marker: mk, el: markerDom.wrap, baseTitle });
+    }
+  });
+
+  // Lightweight class toggle for bypassed waypoints when shortcuts/alternatives are toggled
+  $effect(() => {
+    const bypassedIds = composedRoute?.bypassedWaypointIds ?? null;
+    for (const item of wptMarkers) {
+      const isBypassed = Boolean(item.id > 0 && bypassedIds?.has(item.id));
+      item.el.classList.toggle('bypassed', isBypassed);
+      item.el.title = isBypassed ? `${item.baseTitle} · bypassed by active route` : item.baseTitle;
     }
   });
 
@@ -1532,7 +1575,7 @@
     searchMarker?.remove();
     for (const m of [
       ...nodeMarkers,
-      ...wptMarkers,
+      ...wptMarkers.map((x) => x.marker),
       ...poiMarkers,
       ...splitMarkers,
       ...variantPillMarkers.map((x) => x.marker),

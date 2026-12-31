@@ -79,16 +79,6 @@ type Waypoint struct {
 	CreatedAt string  `json:"created_at"`
 }
 
-type TimelineSegment struct {
-	ID   int64
-	Lat1 float64
-	Lon1 float64
-	Lat2 float64
-	Lon2 float64
-	TS   int64
-	Mode string
-}
-
 type TrackFilter struct {
 	Country      string
 	ActivityType string
@@ -207,22 +197,6 @@ CREATE INDEX IF NOT EXISTS idx_waypoints_track ON waypoints(track_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS waypoints_rtree USING rtree(
 	id, min_lon, max_lon, min_lat, max_lat
 );
-
-CREATE TABLE IF NOT EXISTS timeline_segments (
-	id INTEGER PRIMARY KEY AUTOINCREMENT,
-	lat1 REAL NOT NULL,
-	lon1 REAL NOT NULL,
-	lat2 REAL NOT NULL,
-	lon2 REAL NOT NULL,
-	ts INTEGER NOT NULL,
-	mode TEXT NOT NULL DEFAULT ''
-);
-
-CREATE INDEX IF NOT EXISTS idx_timeline_ts ON timeline_segments(ts);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS timeline_rtree USING rtree(
-	id, min_lon, max_lon, min_lat, max_lat
-);
 `
 	_, err := s.db.Exec(schema)
 	if err != nil {
@@ -234,6 +208,15 @@ CREATE VIRTUAL TABLE IF NOT EXISTS timeline_rtree USING rtree(
 	_, _ = s.db.Exec(`UPDATE tracks SET color = '#22c55e' WHERE track_role = 'shortcut' AND color IN ('#f59e0b', '')`)
 	_, _ = s.db.Exec(`UPDATE tracks SET color = '#f97316' WHERE track_role = 'alternative' AND color IN ('#ec4899', '')`)
 	_, _ = s.db.Exec(`UPDATE tracks SET color = '#ef4444' WHERE track_role = 'bailout' AND color IN ('#14b8a6', '')`)
+
+	// Drop legacy Google Timeline tables if present and reclaim disk space once
+	var hadTimeline int
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='timeline_segments'`).Scan(&hadTimeline)
+	if hadTimeline > 0 {
+		_, _ = s.db.Exec(`DROP TABLE IF EXISTS timeline_rtree`)
+		_, _ = s.db.Exec(`DROP TABLE IF EXISTS timeline_segments`)
+		_, _ = s.db.Exec(`VACUUM`)
+	}
 	return nil
 }
 
@@ -424,6 +407,11 @@ func (s *Store) UpdateTrackMeta(id int64, name, activityType, trackRole, status,
 	return err
 }
 
+func (s *Store) UpdateTrackMtime(id int64, mtime int64) error {
+	_, err := s.db.Exec(`UPDATE tracks SET file_mtime=? WHERE id=?`, mtime, id)
+	return err
+}
+
 const trackCols = `id, trip_id, day_order, country, file_relpath, name, activity_type, track_role, source, source_priority,
 status, start_time, year, distance_m, ascent_m, descent_m, min_ele_m, max_ele_m, has_ele,
 start_lat, start_lon, min_lat, max_lat, min_lon, max_lon, color, geom_hash, geom_blob, file_mtime, created_at`
@@ -459,10 +447,9 @@ func scanTrack(sc scanner) (*Track, error) {
 	return &tr, nil
 }
 
-func (s *Store) CountStats() (tracks int, trips int, timeline int64) {
+func (s *Store) CountStats() (tracks int, trips int) {
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM tracks`).Scan(&tracks)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM trips`).Scan(&trips)
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM timeline_segments`).Scan(&timeline)
 	return
 }
 
@@ -889,94 +876,4 @@ func (s *Store) ListWaypoints(categories []string, tripID *int64, trackID *int64
 		out = append(out, *w)
 	}
 	return out, rows.Err()
-}
-
-// --- Google Timeline Segments ---
-
-func (s *Store) InsertTimelineSegments(segs []TimelineSegment) (int, error) {
-	if len(segs) == 0 {
-		return 0, nil
-	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-
-	stmtSeg, err := tx.Prepare(`INSERT INTO timeline_segments (lat1, lon1, lat2, lon2, ts, mode) VALUES (?, ?, ?, ?, ?, ?)`)
-	if err != nil {
-		return 0, err
-	}
-	defer stmtSeg.Close()
-
-	stmtTree, err := tx.Prepare(`INSERT INTO timeline_rtree (id, min_lon, max_lon, min_lat, max_lat) VALUES (?, ?, ?, ?, ?)`)
-	if err != nil {
-		return 0, err
-	}
-	defer stmtTree.Close()
-
-	count := 0
-	for _, seg := range segs {
-		res, err := stmtSeg.Exec(seg.Lat1, seg.Lon1, seg.Lat2, seg.Lon2, seg.TS, seg.Mode)
-		if err != nil {
-			return count, err
-		}
-		id, err := res.LastInsertId()
-		if err != nil {
-			return count, err
-		}
-		minLon, maxLon := math.Min(seg.Lon1, seg.Lon2), math.Max(seg.Lon1, seg.Lon2)
-		minLat, maxLat := math.Min(seg.Lat1, seg.Lat2), math.Max(seg.Lat1, seg.Lat2)
-		if _, err := stmtTree.Exec(id, minLon, maxLon, minLat, maxLat); err != nil {
-			return count, err
-		}
-		count++
-	}
-	return count, tx.Commit()
-}
-
-func (s *Store) ClearTimeline() error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM timeline_rtree`); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`DELETE FROM timeline_segments`); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-func (s *Store) QueryTimelineBBox(minLon, maxLon, minLat, maxLat float64, limit int) ([]TimelineSegment, error) {
-	if limit <= 0 {
-		limit = 200000
-	}
-	rows, err := s.db.Query(`
-		SELECT s.id, s.lat1, s.lon1, s.lat2, s.lon2, s.ts, s.mode
-		FROM timeline_segments s
-		JOIN timeline_rtree r ON r.id = s.id
-		WHERE r.max_lon >= ? AND r.min_lon <= ? AND r.max_lat >= ? AND r.min_lat <= ?
-		LIMIT ?`, minLon, maxLon, minLat, maxLat, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []TimelineSegment
-	for rows.Next() {
-		var seg TimelineSegment
-		if err := rows.Scan(&seg.ID, &seg.Lat1, &seg.Lon1, &seg.Lat2, &seg.Lon2, &seg.TS, &seg.Mode); err != nil {
-			return nil, err
-		}
-		out = append(out, seg)
-	}
-	return out, rows.Err()
-}
-
-func (s *Store) TimelineCount() (int64, error) {
-	var n int64
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM timeline_segments`).Scan(&n)
-	return n, err
 }

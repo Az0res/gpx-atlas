@@ -19,6 +19,7 @@ import (
 
 	"github.com/Az0res/gpx-atlas/internal/config"
 	"github.com/Az0res/gpx-atlas/internal/db"
+	"github.com/Az0res/gpx-atlas/internal/diskcache"
 	"github.com/Az0res/gpx-atlas/internal/geo"
 	"github.com/Az0res/gpx-atlas/internal/gpxio"
 )
@@ -41,6 +42,7 @@ type POI struct {
 type Service struct {
 	cfg          *config.Config
 	store        *db.Store
+	pruner       *diskcache.Pruner
 	client       *http.Client
 	nearbyClient *http.Client
 }
@@ -52,6 +54,10 @@ func New(cfg *config.Config, store *db.Store) *Service {
 		client:       &http.Client{Timeout: 25 * time.Second},
 		nearbyClient: &http.Client{Timeout: 10 * time.Second},
 	}
+}
+
+func (s *Service) SetPruner(p *diskcache.Pruner) {
+	s.pruner = p
 }
 
 var categoryFilters = map[string][]string{
@@ -317,12 +323,10 @@ func (s *Service) queryOverpassNearbyCached(lat, lon, radiusM float64) ([]cached
 	h := sha1.Sum([]byte(keyStr))
 	cachePath := filepath.Join(s.cfg.CacheDir, "pois", "nearby_"+hex.EncodeToString(h[:])+".json")
 
-	if info, err := os.Stat(cachePath); err == nil && time.Since(info.ModTime()) < 7*24*time.Hour {
-		if raw, err := os.ReadFile(cachePath); err == nil {
-			var cached []cachedNearbyPOI
-			if json.Unmarshal(raw, &cached) == nil {
-				return cached, nil
-			}
+	if raw, err := os.ReadFile(cachePath); err == nil {
+		var cached []cachedNearbyPOI
+		if json.Unmarshal(raw, &cached) == nil {
+			return cached, nil
 		}
 	}
 
@@ -416,7 +420,9 @@ func (s *Service) queryOverpassNearbyCached(lat, lon, radiusM float64) ([]cached
 	}
 
 	if encoded, err := json.Marshal(out); err == nil {
-		_ = os.WriteFile(cachePath, encoded, 0o644)
+		if err := diskcache.WriteAtomic(cachePath, encoded); err == nil {
+			s.pruner.NotifyWrite(int64(len(encoded)))
+		}
 	}
 	return out, nil
 }
@@ -538,16 +544,14 @@ func (s *Service) queryOverpassCached(categories []string, minLon, maxLon, minLa
 	h := sha1.Sum([]byte(keyStr))
 	cachePath := filepath.Join(s.cfg.CacheDir, "pois", hex.EncodeToString(h[:])+".json")
 
-	if info, err := os.Stat(cachePath); err == nil && time.Since(info.ModTime()) < 7*24*time.Hour {
-		if raw, err := os.ReadFile(cachePath); err == nil {
-			var cached []POI
-			if json.Unmarshal(raw, &cached) == nil {
-				for i := range cached {
-					cached[i].Icon = gpxio.NormalizeIcon(cached[i].Icon, cached[i].Category)
-					cached[i].Category = gpxio.CategoryForIcon(cached[i].Icon)
-				}
-				return filterBBox(cached, minLon, maxLon, minLat, maxLat), nil
+	if raw, err := os.ReadFile(cachePath); err == nil {
+		var cached []POI
+		if json.Unmarshal(raw, &cached) == nil {
+			for i := range cached {
+				cached[i].Icon = gpxio.NormalizeIcon(cached[i].Icon, cached[i].Category)
+				cached[i].Category = gpxio.CategoryForIcon(cached[i].Icon)
 			}
+			return filterBBox(cached, minLon, maxLon, minLat, maxLat), nil
 		}
 	}
 
@@ -626,7 +630,9 @@ func (s *Service) queryOverpassCached(categories []string, minLon, maxLon, minLa
 	}
 
 	if encoded, err := json.Marshal(pois); err == nil {
-		_ = os.WriteFile(cachePath, encoded, 0o644)
+		if err := diskcache.WriteAtomic(cachePath, encoded); err == nil {
+			s.pruner.NotifyWrite(int64(len(encoded)))
+		}
 	}
 	return filterBBox(pois, minLon, maxLon, minLat, maxLat), nil
 }

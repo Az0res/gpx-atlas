@@ -1,5 +1,6 @@
 <script lang="ts">
   import {
+    GRADE_BANDS,
     WAYPOINT_CATEGORIES,
     type BaseMapId,
     type OverlayState,
@@ -10,7 +11,6 @@
 
   interface Props {
     overlays: OverlayState;
-    timelineCount: number;
     poiNotice: string;
     poiCount: number;
     hasFinlandTopo?: boolean;
@@ -19,7 +19,6 @@
 
   let {
     overlays,
-    timelineCount,
     poiNotice,
     poiCount,
     hasFinlandTopo = false,
@@ -63,8 +62,9 @@
 
   const activeBadgeCount = $derived(
     (overlays.slopeEnabled ? 1 : 0) +
+      (overlays.gradeEnabled ? 1 : 0) +
+      (overlays.routeGradeEnabled ? 1 : 0) +
       (overlays.secondaryBase ? 1 : 0) +
-      (overlays.timelineEnabled ? 1 : 0) +
       overlays.poiCategories.length,
   );
 </script>
@@ -157,13 +157,65 @@
       </section>
 
       <section>
+        <div class="sec-label">Inclination % (Flat vs Steep)</div>
+        <label class="check-row">
+          <input
+            type="checkbox"
+            checked={overlays.gradeEnabled}
+            onchange={(e) => {
+              const on = e.currentTarget.checked;
+              patch({ gradeEnabled: on, slopeEnabled: on ? false : overlays.slopeEnabled });
+            }}
+          />
+          <span><strong>Terrain Inclination (%)</strong></span>
+        </label>
+        {#if overlays.gradeEnabled}
+          <div class="slider-row">
+            <span class="small muted">Opacity</span>
+            <input
+              type="range"
+              min="0.15"
+              max="1"
+              step="0.05"
+              value={overlays.gradeOpacity}
+              oninput={(e) => patch({ gradeOpacity: parseFloat(e.currentTarget.value) })}
+            />
+            <span class="small val">{Math.round(overlays.gradeOpacity * 100)}%</span>
+          </div>
+        {/if}
+        <label class="check-row">
+          <input
+            type="checkbox"
+            checked={overlays.routeGradeEnabled}
+            onchange={(e) => patch({ routeGradeEnabled: e.currentTarget.checked })}
+          />
+          <span><strong>Color Active Route by Grade %</strong></span>
+        </label>
+        {#if overlays.gradeEnabled || overlays.routeGradeEnabled}
+          <div class="grade-legend" title="Inclination percentage: blue flat (<5%) to purple too steep (35%+)">
+            {#each GRADE_BANDS as b}
+              <span style="background:{b.color};color:{b.textColor}">{b.label}</span>
+            {/each}
+          </div>
+          <div class="row-between muted" style="font-size:10px">
+            <span>Flat</span>
+            <span>Moderate</span>
+            <span>Too steep</span>
+          </div>
+        {/if}
+      </section>
+
+      <section>
         <label class="check-row">
           <input
             type="checkbox"
             checked={overlays.slopeEnabled}
-            onchange={(e) => patch({ slopeEnabled: e.currentTarget.checked })}
+            onchange={(e) => {
+              const on = e.currentTarget.checked;
+              patch({ slopeEnabled: on, gradeEnabled: on ? false : overlays.gradeEnabled });
+            }}
           />
-          <span><strong>2D Slope Shading & Contours</strong></span>
+          <span><strong>Avalanche Slope Angle (27°–45°+)</strong></span>
         </label>
         {#if overlays.slopeEnabled}
           <div class="slider-row">
@@ -220,34 +272,6 @@
                 {label}
               </button>
             {/each}
-          </div>
-        {/if}
-      </section>
-
-      <section>
-        <label class="check-row">
-          <input
-            type="checkbox"
-            checked={overlays.timelineEnabled}
-            onchange={(e) => patch({ timelineEnabled: e.currentTarget.checked })}
-          />
-          <span>
-            <strong>Google Timeline Heatmap</strong>
-            <span class="muted small">({timelineCount.toLocaleString()} segs)</span>
-          </span>
-        </label>
-        {#if overlays.timelineEnabled}
-          <div class="slider-row">
-            <span class="small muted">Opacity</span>
-            <input
-              type="range"
-              min="0.15"
-              max="1"
-              step="0.05"
-              value={overlays.timelineOpacity}
-              oninput={(e) => patch({ timelineOpacity: parseFloat(e.currentTarget.value) })}
-            />
-            <span class="small val">{Math.round(overlays.timelineOpacity * 100)}%</span>
           </div>
         {/if}
       </section>
@@ -443,6 +467,21 @@
   }
 
   .slope-legend span {
+    padding: 2px 0;
+  }
+
+  .grade-legend {
+    display: grid;
+    grid-template-columns: repeat(6, 1fr);
+    gap: 2px;
+    border-radius: 5px;
+    overflow: hidden;
+    text-align: center;
+    font-size: 9.5px;
+    font-weight: 700;
+  }
+
+  .grade-legend span {
     padding: 2px 0;
   }
 
